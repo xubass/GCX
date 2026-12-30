@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>GCX</title>
+  <link rel="icon" type="image/svg+xml" href="gcx.svg">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="themes.css">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="settings.css">
+  <script src="icons.js" defer></script>
+  <script src="i18n.js" defer></script>
+  <script src="replies.js" defer></script>
+  <script src="history.js" defer></script>
+  <script src="usage.js" defer></script>
+  <script src="settings.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+<div id="layout">
+  <aside id="rail" aria-label="Workspace navigation">
+    <div class="rail-head">
+      <div class="wordmark"><img src="gcx.svg" width="26" height="26" alt="">GCX</div>
+      <button class="icon" data-do="sidebar" aria-label="Hide sidebar" title="Hide sidebar (Ctrl+B)"><i data-icon="panel-left"></i></button>
+    </div>
+    <div class="rail-actions">
+      <button class="nav" data-do="new" id="new" aria-haspopup="dialog"><i data-icon="square-pen"></i><span id="newLabel">New task</span><kbd>Ctrl N</kbd></button>
+      <button class="nav" data-do="search"><i data-icon="search"></i><span id="searchLabel">Search tasks</span><kbd>Ctrl K</kbd></button>
+      <button class="nav" data-do="parallel" id="parallel" aria-haspopup="dialog"><i data-icon="workflow"></i>Parallel tasks<span id="slotCount"></span></button>
+    </div>
+    <div class="section-heading">
+      <button id="toggleProjects" aria-controls="projects" aria-expanded="true">Projects<i data-icon="chevron-down"></i></button>
+      <div class="grow"></div>
+      <button class="icon" id="projectView" popovertarget="projectOptions" title="Project display options" aria-label="Project display options"><i data-icon="settings-2"></i></button>
+      <button class="icon" data-do="browse" title="Open project folder" aria-label="Open project folder"><i data-icon="plus"></i></button>
+    </div>
+    <nav id="projects" aria-label="Projects and recent tasks"></nav>
+    <div class="rail-base">
+      <button class="nav" data-do="services" id="serviceLink"><i data-icon="link-2"></i>Gemini<span id="connectionState"><span id="connectionDot" class="dot"></span><span id="connectionLabel"></span></span></button>
+      <button class="nav" data-do="settings"><i data-icon="settings"></i>Settings</button>
+    </div>
+    <div id="railResize" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="rail"
+         aria-label="Resize sidebar" title="Drag to resize the sidebar. Double-click to reset."></div>
+  </aside>
+  <main>
+    <header>
+      <button class="icon" id="expandRail" data-do="sidebar" aria-label="Show sidebar" title="Show sidebar (Ctrl+B)"><i data-icon="panel-left"></i></button>
+      <strong id="pageTitle" hidden></strong>
+      <span id="jobStatus" hidden></span>
+      <div class="grow"></div>
+      <button id="returnLive" class="mini" data-do="live" hidden>Current task<i data-icon="arrow-right"></i></button>
+      <button id="usageButton" popovertarget="usagePanel" aria-haspopup="dialog" aria-label="Remaining quota">
+        <i data-icon="gauge"></i><span id="usageSummary"></span>
+      </button>
+      <button class="icon" data-do="help" title="How GCX works" aria-label="How GCX works"><i data-icon="circle-help"></i></button>
+    </header>
+    <div id="notice" role="status" hidden></div>
+    <div id="threadPane" hidden>
+      <nav id="turnHistory" aria-label="Message history" hidden></nav>
+      <div id="turnPreview" aria-hidden="true" hidden>
+        <div class="turn-heading"><i data-icon="history"></i>Message history<span id="turnPosition"></span><time></time></div>
+        <div id="turnText"></div>
+      </div>
+      <div id="thread" tabindex="0" aria-label="Task activity"><section id="feed" class="measure"></section></div>
+    </div>
+    <div id="center">
+      <section id="work" class="measure">
+        <div id="welcome">
+          <h1>What should we work on?</h1>
+        </div>
+        <div id="actionBar" role="status" hidden></div>
+        <div id="upNext" hidden></div>
+        <div id="composer">
+          <div class="input-row">
+            <textarea spellcheck="false" aria-label="Task description" id="entry" rows="2" maxlength="2800" placeholder="Describe a task for Gemini and Codex…"></textarea>
+            <button class="icon" data-do="expand" id="growEntry" title="Expand editor" aria-label="Expand editor"><i data-icon="maximize-2"></i></button>
+          </div>
+          <div class="tools">
+            <button class="icon" id="import" data-do="import" title="Add a /cx summary" aria-label="Add a /cx summary"><i data-icon="plus"></i></button>
+            <button class="tool project-choice" id="projectChoice" popovertarget="composerProject" aria-haspopup="dialog" title="Current project" disabled><i data-icon="folder"></i><span id="name"></span><i data-icon="chevron-down"></i></button>
+            <div id="composerProject" popover="auto" role="dialog" aria-labelledby="currentProjectTitle">
+              <div id="currentProjectTitle">Current project</div>
+              <button id="currentFolder" autofocus><i data-icon="folder"></i><span class="truncate"><span id="currentFolderName"></span><small id="currentFolderPath" class="truncate"></small></span><i data-icon="check"></i></button>
+              <button id="chooseFolder"><i data-icon="folder-plus"></i>Open project folder</button>
+            </div>
+            <div class="mode-switch" role="group" aria-label="Message mode">
+              <button id="chatMode" aria-pressed="false" title="Chat directly with Gemini"><i data-icon="message-square"></i>Chat</button>
+              <button id="workMode" aria-pressed="true" title="Gemini plans, Codex executes, Gemini reviews"><i data-icon="workflow"></i>Work</button>
+            </div>
+            <div class="grow"></div>
+            <button id="chatProvider" class="tool" popovertarget="chatModels" aria-label="Gemini chat model" aria-haspopup="dialog" hidden><i data-icon="sparkles"></i><span class="provider-name">Gemini</span><span id="chatModelLabel"></span><i data-icon="chevron-down"></i></button>
+            <button class="tool" id="modelChoice" aria-label="Gemini task model" popovertarget="taskModels" aria-haspopup="dialog"><span id="modelLabel"></span><i data-icon="chevron-down"></i></button>
+            <button class="tool" id="codexChoice" aria-label="Codex execution model" popovertarget="codexModels" aria-haspopup="dialog"><i data-icon="terminal"></i><span class="truncate" id="codexLabel"></span><i data-icon="chevron-down"></i></button>
+            <button class="tool" id="strategyChoice" aria-label="Execution strategy" data-do="strategies" aria-haspopup="dialog"><span id="strategyLabel"></span><i data-icon="chevron-down"></i></button>
+            <button class="tool" id="rights" aria-label="Task permissions" data-do="permissions" aria-haspopup="dialog"><i data-icon="shield-check"></i><span id="accessLabel"></span><i data-icon="chevron-down"></i></button>
+            <div class="send-controls">
+              <button id="pause" class="icon" data-do="pause" hidden></button>
+              <button id="cancel" class="icon" data-do="cancel" title="Stop task" aria-label="Stop task" hidden><i data-icon="square"></i></button>
+              <button id="send" aria-label="Submit task" data-do="send" disabled><i data-icon="arrow-up"></i></button>
+            </div>
+          </div>
+        </div>
+        <div id="workSend" hidden>
+          <span id="workHint" role="status"></span>
+          <button id="queueTask" data-do="queueTask">Add to queue</button>
+          <button id="steerTask" data-do="steerTask">Add instruction<kbd></kbd></button>
+        </div>
+        <div id="footnote" hidden></div>
+        <div id="prompts" aria-label="Starter prompts">
+          <button data-do="sample" data-prompt="Read this project without changing files. Explain the entry points, how the components fit together, and how I can run the tests."><i data-icon="book-open"></i>Explore project</button>
+          <button data-do="sample" data-prompt="Review the current code for a reproducible bug. Report the evidence, expected behavior and a focused fix before changing anything."><i data-icon="bug"></i>Find a bug</button>
+          <button data-do="sample" data-prompt="Help me plan a change. Ask what I want to build, then identify the affected files and propose small, testable steps."><i data-icon="list-checks"></i>Plan a change</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+<div class="model-popover" id="chatModels" popover="auto" role="dialog" aria-label="Gemini chat model"></div>
+<div class="model-popover" id="taskModels" popover="auto" role="dialog" aria-label="Gemini task model"></div>
+<div class="model-popover" id="codexModels" popover="auto" role="dialog" aria-label="Codex execution model"></div>
+<div class="rail-menu" id="projectOptions" popover="auto" role="group" aria-label="Project display options"></div>
+<div class="rail-menu" id="projectDetails" popover="auto" role="group" aria-label="Project details"></div>
+<div id="usagePanel" popover="auto" role="dialog" aria-labelledby="usageTitle">
+  <div class="usage-head">
+    <strong id="usageTitle">Remaining quota</strong>
+    <button class="icon" id="refreshUsage" title="Refresh quota" aria-label="Refresh quota"><i data-icon="refresh-cw"></i></button>
+  </div>
+  <div id="usageDetails"></div>
+  <div id="usageNote"></div>
+</div>
+<dialog id="modal" aria-labelledby="modalTitle">
+  <div class="modal-head"><h2 id="modalTitle"></h2><button class="icon" data-do="dismiss" aria-label="Close"><i data-icon="x"></i></button></div>
+  <div id="modalBody"></div>
+  <div id="modalFoot"></div>
+</dialog>
+<div id="toast" hidden role="status"></div>
+</body>
+</html>

@@ -1,0 +1,3 @@
+interface:
+  display_name: "GCX 桌面调度"
+  short_description: "从 Antigravity 向 Gemini 桌面端提交任务，由同一项目的 Codex 会话执行"

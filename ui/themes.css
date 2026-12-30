@@ -1,0 +1,46 @@
+/* Each preview uses the same colors as the full window. */
+:root,[data-theme=graphite]{
+  color-scheme:dark;
+  --bg:#121212;--side:#1b1b1b;--panel:#222222;--inset:#191919;--popup:#2b2b2b;--bubble:#292929;
+  --fg:#f1f1f1;--sub:#b3b3b3;--muted:#999999;--accent:#f2f2f2;--on-accent:#161616;
+  --link:#8bc1ff;--ok:#70d4a3;--warn:#f1bb79;--danger:#ffaaa3;--offline:#888;
+  --hover:#282828;--active:#303030;--edge:#343434;--border:#414141;--raised:#404040;
+}
+[data-theme=cloud]{
+  color-scheme:light;
+  --bg:#fafbfd;--side:#eef1f6;--panel:#ffffff;--inset:#f2f5f9;--popup:#ffffff;--bubble:#e7eefb;
+  --fg:#202939;--sub:#4a586e;--muted:#59677a;--accent:#295eaf;--on-accent:#ffffff;
+  --link:#205bad;--ok:#137351;--warn:#885009;--danger:#ac3135;--offline:#8591a1;
+  --hover:#e5ebf4;--active:#dae5f6;--edge:#dae1eb;--border:#c8d2e0;--raised:#d1def1;
+}
+[data-theme=midnight]{
+  color-scheme:dark;
+  --bg:#101727;--side:#151f33;--panel:#1b2740;--inset:#121c30;--popup:#202f4a;--bubble:#233858;
+  --fg:#ebf1ff;--sub:#bac9e5;--muted:#9aaeca;--accent:#96bcff;--on-accent:#0a2044;
+  --link:#a2caff;--ok:#65dbb3;--warn:#ffca85;--danger:#ffa9ac;--offline:#8998b2;
+  --hover:#23314e;--active:#2b3f64;--edge:#2e3c57;--border:#3a4a68;--raised:#374e75;
+}
+[data-theme=pine]{
+  color-scheme:dark;
+  --bg:#0f1c19;--side:#142520;--panel:#1b302a;--inset:#12231f;--popup:#203932;--bubble:#234137;
+  --fg:#e5f5ec;--sub:#b5cfc2;--muted:#9bb7a9;--accent:#8bdbb2;--on-accent:#0d2e22;
+  --link:#93ddce;--ok:#82e6ab;--warn:#f5c58b;--danger:#ffaea4;--offline:#819e90;
+  --hover:#21382f;--active:#2a483d;--edge:#2b4039;--border:#3e594e;--raised:#365649;
+}
+[data-theme=paper]{
+  color-scheme:light;
+  --bg:#faf5eb;--side:#efe8d9;--panel:#fffcf6;--inset:#f4eddf;--popup:#fffaf0;--bubble:#efe2ca;
+  --fg:#392d23;--sub:#675440;--muted:#73604c;--accent:#91441f;--on-accent:#fffaf2;
+  --link:#874019;--ok:#336740;--warn:#804403;--danger:#a63122;--offline:#948270;
+  --hover:#ece2cf;--active:#e6d7bc;--edge:#e4dac8;--border:#d6c7ae;--raised:#dfceb2;
+}
+:root{
+  --secondary-fg:color-mix(in srgb,var(--fg) 55%,var(--sub));
+  --accent-hover:color-mix(in srgb,var(--accent) 85%,var(--on-accent));
+  --focus:color-mix(in srgb,var(--accent) 45%,var(--border));
+  --scroll:color-mix(in srgb,var(--fg) 23%,var(--side));
+  --notice:color-mix(in srgb,var(--warn) 13%,var(--bg));
+  --danger-bg:color-mix(in srgb,var(--danger) 17%,var(--panel));
+  --danger-hover:color-mix(in srgb,var(--danger) 24%,var(--panel));
+  --file-bg:color-mix(in srgb,var(--link) 13%,var(--panel));
+}

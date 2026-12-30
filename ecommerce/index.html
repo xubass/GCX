@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾物集 SHIWU · 日常好物商店</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script>
+</head>
+<body id="top">
+<header><div class="wrap bar">
+<a class="logo" href="#top"><svg viewBox="0 0 40 40" width="37" fill="currentColor"><path d="M2 18Q2 2 18 2V18ZM22 18V2Q38 2 38 18ZM2 22H18V38Q2 38 2 22M22 22H38Q38 38 22 38"/></svg>拾物集 <small>SHIWU</small></a>
+<nav id="nav"></nav>
+<label class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="搜索好物、分类…" aria-label="搜索商品"></label>
+<button id="wish" aria-label="仅看心愿单" aria-pressed="false"><i data-icon="heart"></i><b>0</b></button>
+<button id="bag" aria-label="打开购物车"><i data-icon="bag"></i><b>0</b></button>
+</div></header>
+<main class="wrap">
+<section id="hero">
+<div id="scene"></div>
+<div class="copy"><small>SHIWU　/　生活提案　<span id="issue"></span></small>
+<h1 id="headline"></h1><p id="sub"></p>
+<button class="primary" id="shop">立即选购 <i data-icon="arrow"></i></button></div>
+<div class="pager"><button id="prev" aria-label="上一张">‹</button><span id="page"></span><button id="next" aria-label="下一张">›</button></div>
+</section>
+<section id="goods">
+<div class="row title"><h2 id="heading">精选好物</h2><span id="count"></span><button id="reset">重置筛选</button></div>
+<div class="filters"><div id="cats"></div>
+<label class="sale"><input type="checkbox" id="sale">仅看折扣</label>
+<select id="sort" aria-label="排序"><option>综合排序</option><option>价格升序</option><option>价格降序</option><option>销量优先</option></select></div>
+<div id="grid"></div>
+</section>
+<section class="services"><span><i data-icon="truck"></i>满 ¥299 包邮</span><span><i data-icon="shield"></i>正品保障</span><span><i data-icon="return"></i>7 天无理由退换</span></section>
+<footer>© SHIWU 拾物集　·　演示商店<a href="#goods">精选好物</a><a href="#top">返回顶部 ↑</a></footer>
+</main>
+<dialog id="detail" aria-label="商品详情"></dialog>
+<dialog id="cart" aria-label="购物车">
+<div class="row"><h2>购物车</h2><button data-close aria-label="关闭">×</button></div>
+<div id="shipping"></div><div id="lines"></div>
+<form id="coupon"><input placeholder="WELCOME20 满 100 减 20" aria-label="优惠码" required><button>使用</button></form>
+<div id="bill"></div><button class="primary" id="checkout">提交模拟订单</button>
+</dialog>
+<dialog id="success" aria-label="模拟订单结果"><h2>模拟订单已提交</h2><p id="receipt"></p><p>仅供演示，未产生实际扣款或配送。</p><button class="primary" data-close>继续逛逛</button></dialog>
+<div id="toast" role="status"></div>
+</body></html>
