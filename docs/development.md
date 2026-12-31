@@ -4,7 +4,14 @@
 
 ## 从源码启动
 
-在 Windows x64 上准备 **Python 3.12 x64**、**Pillow**、**.NET Framework 64 位编译器**和 **WebView2 Runtime**。下列示例在 PowerShell 中运行，假设当前目录是仓库根目录。
+要使用与 Windows 安装版 1.0.33 对应的源码，请[下载源码 ZIP](https://github.com/xubass/GCX/archive/refs/tags/v1.0.33.zip) 并解压，或在 PowerShell 中检出发布标签。
+
+```powershell
+git clone --branch v1.0.33 --single-branch https://github.com/xubass/GCX.git
+Set-Location GCX
+```
+
+在 Windows x64 上准备 **Python 3.12 x64**、**Pillow**、**.NET Framework 64 位编译器**和 **WebView2 Runtime**。以下命令在源码根目录中运行。
 
 ```powershell
 python.exe -VV
@@ -21,22 +28,11 @@ $env:GCX_HOME = Join-Path (Get-Location) ".build\dev-data"
 
 `GCX_HOME` 隔离 GCX 的历史、设置和锁，不会给 Gemini 或 Codex 创建独立账号。请避免同时用开发版和安装版向相同项目派发任务。
 
-### 确认源码支持的功能
-
-本仓库的[初始源码](https://github.com/xubass/GCX/tree/fc01bafa0c779439e2a052111d072e6fb998cbb8)早于 1.0.33 安装版。以实际检出的文件和 `--help` 为准。构建时提高版本号不会增加缺失的功能。
-
-| 检查项 | 适用范围 |
-| --- | --- |
-| `GCX.cmd`、`console.pyw`、`gcxctl.py` | 仓库根目录的开发入口 |
-| `gcx/onboarding.py`、`ui/onboarding.js` | 包含首次引导的版本 |
-| `gcxctl.py --help` 显示 `memory` 或 `storage` | 支持相应的[项目记忆与存储管理](data.md)命令 |
-| `tests/setup_browser.py` 等可选测试文件 | 在包含对应功能的源码版本中运行 |
-
 首次启动会编译 [桌面窗口](../desktop/Shell.cs)，连接 Gemini 时会编译 [桌面适配器](../desktop/GeminiWindow.cs)。生成文件位于 `.build`。仓库中的 [GCX.exe](../GCX.exe) 和 [GCX.cmd](../GCX.cmd) 调用本机 Python 启动 [console.pyw](../console.pyw)。直接用浏览器打开 HTML 无法访问本地任务。
 
 ### 手动检查依赖
 
-如果当前源码不提供一键安装，请先安装并登录 [Gemini 桌面端](https://gemini.google/desktop/)。只使用普通对话可以跳过下面的工作模式检查。
+首次使用可按[环境检查引导](getting-started.md#首次启动)安装缺失组件。手动配置时，先安装并登录 [Gemini 桌面端](https://gemini.google/desktop/)。只使用普通对话可以跳过下面的工作模式检查。
 
 ```powershell
 codex --version
@@ -112,7 +108,17 @@ python.exe -I -B -X utf8 release\publish.py --install
 
 [一键更新 GCX.cmd](../一键更新%20GCX.cmd) 和已绑定开发目录的 **设置 → 版本与更新 → 更新** 都会打包本机开发目录里的内容。请先核对目录和改动。这个操作不会从 GitHub 拉取源码，也不会上传安装包。发布脚本见 [release/publish.py](../release/publish.py)。
 
-初始版本见 [release/VERSION](../release/VERSION)。发布内容变化时自动增加补丁版本号。未改变时复用现有版本号。需要指定新的主版本或次版本时，可传入 `--version 1.1.0` 等更高的版本号。更换开发目录后，从新目录运行一次本地发布脚本以更新绑定。直接在新电脑运行安装包不会绑定开发目录，可以通过运行新版安装包更新。
+首次构建的默认版本由 [release/VERSION](../release/VERSION) 指定，`v1.0.33` 对应 `1.0.33`。本机已有相同或更高版本时，发布内容变化会自动增加补丁版本号，未改变时复用现有版本号。需要指定新的主版本或次版本时，可传入 `--version 1.1.0` 等更高的版本号。更换开发目录后，从新目录运行一次本地发布脚本以更新绑定。直接在新电脑运行安装包不会绑定开发目录，可以通过运行新版安装包更新。
+
+### 核对 1.0.33 构建指纹
+
+发布时使用 Windows x64 官方 Python 3.12.5 和 Pillow 12.2.0。以下命令读取构建所用的源码和依赖文件，计算安装包内 `release.json` 记录的 `sourceHash`。
+
+```powershell
+python.exe -I -B -X utf8 -c "import sys; sys.path.insert(0, 'release'); import publish; print(publish.fingerprint())"
+```
+
+预期值为 `928cccdc6e1279ab065394fab06eb6de6c9a0bde8d5017475747af6d65d20087`。指纹包含 Python 的完整版本信息、Pillow 版本、构建文件路径和原始字节，换行符变化也会影响结果。核对下载的安装包本身请使用[安装包 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe.sha256)。
 
 ## 测试
 
@@ -134,17 +140,17 @@ foreach ($test in Get-ChildItem -Path "tests\*_browser.py" -File) {
 }
 ```
 
-**Windows 安装与托盘测试**使用临时目录，托盘测试会短暂显示测试窗口。支持项目记忆和参考图的版本还可运行协作测试。
+**Windows 安装与托盘测试**使用临时目录，托盘测试会短暂显示测试窗口。协作测试覆盖项目记忆和参考图。
 
 ```powershell
 python.exe -B -X utf8 tests\release_windows.py
 python.exe -B -X utf8 tests\tray_windows.py
-if (Test-Path -LiteralPath "tests\collaboration_windows.py") {
-    python.exe -B -X utf8 tests\collaboration_windows.py
-}
+python.exe -B -X utf8 tests\collaboration_windows.py
 ```
 
 ## 组件来源与图标
+
+GCX 内置的 Codex 调用组件位于 [components](../components/delegate.py)。其中 `delegate.py` 附带 [oil-delegate 的 MIT 许可证](../components/oil-delegate.LICENSE)。
 
 WebView2 SDK 的三个运行组件来自 [Microsoft.Web.WebView2 1.0.3537.50](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3537.50)，附带[许可证](../desktop/webview2/LICENSE.txt)与[声明](../desktop/webview2/NOTICE.txt)。界面操作图标使用 Lucide 0.468.0，附带[图标许可证](../ui/lucide-LICENSE.txt)。
 

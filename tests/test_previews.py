@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from gcx.gui import Console
+from gcx.outputs import task_files
 from gcx.previews import local_image, task_images
 from gcx.shell import native_image_message
 from gcx.state import log
@@ -91,6 +92,17 @@ class PreviewTests(unittest.TestCase):
         self.app.select(other)
         self.app.handle(dict(save,path=str(other)))
         self.assertEqual(self.rows[-1],("imageSaveResult",{"status":"stale"}))
+
+    def test_read_inventory_is_not_a_gallery_or_file_list_for_a_later_write(self):
+        (self.work/"old.html").write_text("old",encoding="utf-8")
+        (self.work/"result.png").write_bytes(self.png)
+        self.record("build","系统","第 1 步已交给 /cx · read")
+        self.record("build","Codex","old.html\nkitten.png")
+        self.assertEqual([i["name"] for i in task_images(self.app.store,"build")],["kitten.png"])
+        self.record("build","系统","第 2 步已交给 /cx · workspace-write")
+        self.record("build","Codex","保存路径：result.png")
+        self.assertEqual([i["name"] for i in task_images(self.app.store,"build")],["result.png"])
+        self.assertEqual([f["name"] for f in task_files(self.app.store,"build")["files"]],["result.png"])
 
     def test_nested_unicode_and_quoted_names(self):
         folder=self.work/"素材 文件"

@@ -161,6 +161,9 @@ static class Windows
     {
         string release = Release(next.Current);
         string options = before != null && before.Current == next.Current ? "" : " --backup";
+#if SETUP
+        if (!quiet) options += " --interactive";
+#endif
         string check = Run(Path.Combine(release, "runtime", "python.exe"), "-B -X utf8 verify.py" + options, release);
         if (!check.EndsWith("OK", StringComparison.Ordinal)) throw new IOException("安装包或备份未通过检查。");
         string pointer = Active + ".new";

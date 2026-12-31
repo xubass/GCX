@@ -8,7 +8,7 @@ import time
 
 from .instance import FileLock
 from .parallel import AutoLimit, DEFAULT_LIMIT, MAX_CONCURRENT
-from .state import queue_ready
+from .state import holding_instructions, queue_ready
 
 DESKTOP_CALLS = {"tick", "autoConnect", "reconnect", "inspect", "bind", "connectChat"}
 
@@ -31,6 +31,7 @@ class Scheduler:
         self.owner = self.last = None
         self.chat_active = None
         self.chat_check = None
+        self.work_check = None
         self.chat_linked = False
         self.live_chat_model = ""
         self.next_chat_check = 0
@@ -54,7 +55,7 @@ class Scheduler:
         if state["phase"] in {"running", "sending"}:
             return True
         return project.linked and (state["phase"]=="waiting" or (
-            not state["paused"] and state["phase"] in {"queued","report","run"}))
+            not state["paused"] and state["phase"] in {"queued","report","run"} and not holding_instructions(state)))
 
     def admit(self, states):
         for group in (self.waiting, self.admitted):
@@ -159,6 +160,17 @@ class Scheduler:
             p.poll_key=(state["job"],state["phase"])
 
     def _schedule_desktop(self, current, states, now):
+        if self.work_check:
+            project, state, future = self.work_check
+            if future.done():
+                self.work_check = None
+                self.client.close()
+                if project is current:
+                    project.finish_watch(state,future)
+                    if project.linked:
+                        self.last = project
+                self.wake()
+            return
         if self.chat_check:
             if self.chat_check.done():
                 future,self.chat_check=self.chat_check,None
@@ -233,17 +245,24 @@ class Scheduler:
             self.chat_active=p,future
             future.add_done_callback(lambda _: self.wake())
             return
-        # Passive inspections run last, off the controller thread. They do
-        # not navigate, wake Gemini, acquire a Codex slot or change ownership.
+        # Observers run last, off the controller thread, without a Codex slot.
         if current.chat_mode and current.started and not current.pending and now>=self.next_chat_check:
             if self.client.acquire():
                 self.chat_check=self.desktop.submit(current.inspect_chat_status)
                 self.chat_check.add_done_callback(lambda _: self.wake())
             return
+        if now>=current.next_watch and current.can_watch(states[current]):
+            if self.client.acquire():
+                state = states[current]
+                future = self.desktop.submit(current.check_saved,state)
+                self.work_check = current,state,future
+                future.add_done_callback(lambda _: self.wake())
+            return
         # No round-robin navigation of inactive chats. Keep the selected
         # conversation available for direct commands when there is no other work.
         if (current.linked and not current.chat_mode and not current.pending and now>=current.next_tick
-                and current not in self.waiting and states[current]["phase"] not in {"run","running"}):
+                and current not in self.waiting and states[current]["phase"] not in {"run","running"}
+                and not holding_instructions(states[current])):
             self._tick(current, states[current], passive=True)
 
     def schedule(self, current, states):

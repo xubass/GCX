@@ -3,29 +3,31 @@ from __future__ import annotations
 
 import os
 import secrets
-import shutil
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
-from .adapters import CX, DELEGATE, ChatCancel, ChatMatchRequired, Codex, DATA, DEFAULT_MODEL, Desktop, NotSubmitted, ROOT, StoppedReply, check_chat_model, require_task
-from .adapters import GeminiBusy, TASK_DRAFT, task_chat_url, transient_desktop_error
+from .adapters import ChatCancel, ChatMatchRequired, Codex, DATA, DEFAULT_MODEL, Desktop, NotSubmitted, ROOT, StoppedReply, check_chat_model, require_task
+from .adapters import (GeminiBusy, NOT_TASK, SAVED_CHAT_MISSING, TASK_ATTACHMENTS, TASK_DRAFT,
+                       USAGE_OPEN, task_chat_url, transient_desktop_error)
 from .codex_model import cli_default, session_model
 from .execution import model_catalog
 from .instance import ProjectLock
-from . import installation
+from . import installation, onboarding, storage, vision, viewports
 from .outputs import MAX_FILES, open_output, original_prompt, public_result, task_files
 from .presentation import as_events, english
 from .previews import task_images
 from .router import (Router, MAX_STEPS, can_recheck, can_submit_report, check_instruction_size,
-                     interpret, recheck, step_limit, submit_report, task_prompt)
+                     interpret, pending_report_draft, recheck, step_limit, submit_report, task_prompt)
 from .scheduler import Scheduler
 from .shell import main_loop
 from .usage import UsageMonitor
-from .state import (FINAL, HISTORY_PAGE, STEERABLE, Store, add_instruction, can_steer, clean, control,
-                    enqueue, permission, queue_followup, queue_ready, start_next, stamp)
+from .state import (FINAL, HISTORY_PAGE, STEERABLE, WITHDRAW_SECONDS, Store, add_instruction, can_steer, clean, control,
+                    enqueue, pending_instruction_ids, permission, queue_followup, queue_ready, start_next, stamp)
 
 
 def project_name(path):
@@ -34,13 +36,15 @@ def project_name(path):
 
 RECONNECT_FAILED = "Gemini could not reconnect. Your task is saved. Check Gemini and reconnect."
 REPLY_DISCONNECTED = "Gemini is not responding. GCX kept the original request. Reconnect to continue reading."
+WATCH_INTERVAL = 5
 
 
 class Project:
     """All mutable task state belongs to this workspace, never to the selected tab."""
-    def __init__(self, store, scheduler, emit, automatic):
+    def __init__(self, store, scheduler, emit, automatic, selected=lambda:True):
         self.store, self.scheduler, self.emit = store, scheduler, emit
         self.automatic = automatic
+        self.selected = selected
         self.lock = ProjectLock(store)
         self.router = Router(store, None, Codex(store.path))
         self.name = project_name(store.path)
@@ -60,12 +64,15 @@ class Project:
         self.chat_match = None
         self.history_from = self.history_before = None
         self.history_thread = ""
+        self.chat_history_limit = HISTORY_PAGE
         self.chat_stage = ""
         self.chat_preview = ""
         self.chat_mode = False
         self.next_tick = 0
         self.poll_key = None
         self.disconnected_by_user = False
+        self.watch_reason = ""
+        self.next_watch = 0
         self.recheck_after_connect = None
         self.reset_recovery()
         self.model_key = self.model_lookup = None
@@ -93,6 +100,64 @@ class Project:
     def reset_recovery(self):
         self.busy_until = self.retry_at = self.recovery_attempt = 0
         self.recovery_reason = ""
+
+    def watch_after_failure(self, action, exc):
+        """After active retries, yield the desktop and watch for a safe return."""
+        if (action not in {"tick","reconnect"} or self.disconnected_by_user or not self.automatic()
+                or self.chat_mode or self.router.desktop is None):
+            return
+        state = self.store.read()
+        if not state.get("task_mode") or not task_chat_url(state["chat"]) or not state["last"]:
+            return
+        reason = str(exc)
+        if reason in (TASK_DRAFT,TASK_ATTACHMENTS):
+            self.watch_reason = "attachments" if reason==TASK_ATTACHMENTS else "draft"
+        elif reason in (SAVED_CHAT_MISSING,NOT_TASK,USAGE_OPEN,"请在 Gemini 切回本项目绑定的对话。",
+                         "请切回项目绑定的 Gemini 会话。","已切换会话，未接收消息。"):
+            self.watch_reason = "chat"
+        elif isinstance(exc,GeminiBusy) or transient_desktop_error(exc):
+            self.watch_reason = "connection"
+        else:
+            return
+        self.next_watch = time.monotonic()+WATCH_INTERVAL
+
+    def can_watch(self, state):
+        return bool(self.watch_reason and self.automatic() and self.selected() and not self.disconnected_by_user
+                and not self.scheduler.stopping
+                and not self.linked and not self.chat_mode and not self.pending and not self.importing
+                and not self.candidate and not self.chat_turn and not state["paused"]
+                and state.get("task_mode") and task_chat_url(state["chat"]) and state["last"])
+
+    def same_watch(self, state):
+        live = self.store.read()
+        return self.can_watch(live) and all(live.get(k)==state.get(k) for k in ("job","phase","chat","last","tag"))
+
+    def check_saved(self, state):
+        # Two separate samples, with the desktop lease released between
+        # them, keep a transient new-chat frame from causing a navigation.
+        def restore(source):
+            if self.watch_reason==source and self.same_watch(state):
+                return self.router.desktop.restore_idle(state["chat"],source)
+        return self.router.observe_saved(state,restore)
+
+    def finish_watch(self, state, future):
+        self.next_watch = time.monotonic()+WATCH_INTERVAL
+        if not self.same_watch(state):
+            return
+        if future.exception() is not None:
+            self.watch_reason = "connection"
+            return
+        try:
+            reason, view = future.result()
+            if reason:
+                if reason in ("home","usage") and self.watch_reason!=reason:
+                    self.next_watch = time.monotonic()+1
+                self.watch_reason = reason
+                return
+            self.connect(view)
+            self.stop.clear()
+        except (RuntimeError, ValueError, OSError):
+            self.watch_reason = "connection"
 
     def recover_connection(self, action, exc):
         """Reattach an observer, never replay a message, probe or Codex call."""
@@ -193,6 +258,8 @@ class Project:
             return
         if state["chat"]:
             self.handle(dict(cmd="reconnect",path=self.store.path))
+            if open_chat and state.get("task_mode"):
+                self.connect_request = dict(idle_only=True)
         elif state["phase"] in FINAL | {"queued"}:
             self.handle(dict(cmd="autoConnect",path=self.store.path,job=state["job"],phase=state["phase"]))
         else:
@@ -248,8 +315,13 @@ class Project:
             # Keep a linked thread visible even if a later page ends halfway
             # through it. Only merge events older than the contiguous window.
             missing = focus - {row[2] for row in rows[-HISTORY_PAGE:]} - {""}
+            if self.history_thread.startswith("chat-"):
+                # The latest page may contain just the last reply of a chat.
+                # Page that conversation without loading unrelated project events.
+                missing.add(self.history_thread)
             for job in missing:
-                linked = self.store.events(HISTORY_PAGE,with_models=True,job=job)
+                limit = self.chat_history_limit if job.startswith("chat-") else HISTORY_PAGE
+                linked = self.store.events(limit,with_models=True,job=job)
                 rows.extend(row for row in linked if row[0]<self.history_before)
             if missing:
                 rows.sort(key=lambda row:row[0])
@@ -264,6 +336,9 @@ class Project:
                 last.setdefault("codexModel",model)
         busy = self.pending[0] if self.pending and self.pending[0] not in {"tick","codex"} else ""
         return dict(path=self.store.path,name=self.name,events=records,historyBefore=self.history_before,
+                    planning=s.get("planning",False),visual=s.get("visual",False),
+                    visualBatch=s.get("review_images",{}).get("batch"),
+                    sendingPictures=s["phase"]=="sending" and bool(s.get("outgoing")),
                     inputMode="chat" if self.chat_mode else "work",
                     chatLinked=self.scheduler.chat_linked or self.chat_stage=="wait",
                     chatLiveModel=self.scheduler.live_chat_model,
@@ -289,9 +364,12 @@ class Project:
                     canSubmitReport=can_submit_report(s),
                     rechecking=bool(s.get("rechecking")),
                     recovering=bool(self.recovery_reason), recoveryReason=self.recovery_reason,
+                    watchReason=self.watch_reason if self.can_watch(s) else "",
                     recoveryAttempt=self.recovery_attempt,
                     canSteer=can_steer(s), pendingInstructions=len(s.get("pending_instructions", [])),
-                    queue=s.get("queue",[]),queueReady=queue_ready(s),payloadSource=s.get("payload_source",""),
+                    pendingInstructionIds=pending_instruction_ids(s, rows),
+                    queue=[{k:v for k,v in item.items() if k!="workflow"} for item in s.get("queue",[])],
+                    queueReady=queue_ready(s),payloadSource=s.get("payload_source",""),
                     **{key:s.get(key) for key in ("job","phase","goal","paused","step","session",
                                                   "cancel_after","request","tag","source")})
 
@@ -302,6 +380,7 @@ class Project:
     def disconnect(self):
         self.stop.set()
         self.disconnected_by_user = True
+        self.watch_reason = ""
         self.recheck_after_connect = None
         self.reset_recovery()
         self.await_status = 0
@@ -319,6 +398,21 @@ class Project:
         cmd = args["cmd"]
         if args.get("path") != self.store.path:
             raise ValueError("The selected project changed. Please check the folder.")
+        if cmd=="confirmVisual":
+            # The previous UI promised to keep even the receipt local until
+            # approval. Honor that once, including interrupted manual previews.
+            with self.store.update() as s:
+                self.check_task(args,s)
+                if (self.chat_mode or s["phase"]!="visual" or s["paused"] or not s.get("payload")
+                        or s.get("payload_source") not in ("codex","manual") or not s.get("tag")
+                        or args.get("tag")!=s["tag"] or args.get("batch")!=s.get("review_images",{}).get("batch")
+                        or args.get("positions")!=[] or args.get("images",[])!=[]):
+                    raise ValueError(vision.STALE)
+                s.pop("review_images",None)
+                s.pop("visual_note",None)
+                s["phase"]="report"
+            self.next_tick=0
+            return
         if cmd=="loadOlder":
             before=args.get("before")
             if type(before) is int and before==self.history_before:
@@ -326,6 +420,15 @@ class Project:
                 if older:
                     self.history_from=older[0][0]
                 self.history_before=None
+            return
+        if cmd=="loadChatHistory":
+            thread=args.get("thread")
+            if not self.store.has_chat(self.store.path,thread):
+                raise ValueError("This conversation changed. Review it before trying again.")
+            if self.history_thread!=thread:
+                self.history_thread=thread
+                self.chat_history_limit=HISTORY_PAGE
+            self.chat_history_limit+=HISTORY_PAGE
             return
         if cmd=="setMode":
             mode=args.get("mode")
@@ -397,9 +500,13 @@ class Project:
                     self._chat_error("Chat stopped.")
                     self._clear_chat()
             return
-        if self.chat_mode and cmd in {"submit","queue","steer","reply","import","approve","startNext","submitReport"}:
+        if self.chat_mode and cmd in {"submit","queue","steer","withdrawInstruction","reply","import","approve","startNext","submitReport"}:
             raise ValueError("Switch to Work to manage tasks.")
-        if cmd=="stopConnect" and self.recovery_reason and not (self.pending and self.pending[0] in {"autoConnect","reconnect"}):
+        if cmd=="withdrawInstruction":
+            text = self.store.withdraw_instruction(args.get("job"), args.get("id"))
+            self.emit("instructionWithdrawn", path=self.store.path, job=args["job"], id=args["id"], text=text)
+            return
+        if cmd=="stopConnect" and (self.recovery_reason or self.watch_reason) and not (self.pending and self.pending[0] in {"autoConnect","reconnect"}):
             self.disconnect()
             return
         if self.pending and self.pending[0] in {"autoConnect","reconnect"}:
@@ -441,6 +548,8 @@ class Project:
             self.next_tick = 0
             return
         if cmd in {"submit","queue","steer","unqueue","startNext","reply","approve","pause","resume","cancel"}:
+            if cmd in ("submit","queue"):
+                pictures=vision.references(args.get("images",[]))
             with self.store.update() as s:
                 # A phase change during typing cannot turn a follow-up into
                 # an answer or into permission to edit the current project.
@@ -465,14 +574,23 @@ class Project:
                     self.check_task(args,s)
                 if cmd=="steer":
                     add_instruction(s,args.get("text"))
+                    s["instruction_after"] = time.time() + WITHDRAW_SECONDS
                 elif cmd in {"queue","submit"}:
                     model = args.get("model",DEFAULT_MODEL)
                     execution = args.get("execution")
                     access = args.get("permission","ask")
+                    # Only planning needs a client capable of displaying acceptance criteria.
+                    capable = args.get("collaborate") is True
+                    workflow = dict(planning=s.get("autoplan",capable),
+                                    visual=args.get("visual") is True and access!="read")
+                    if workflow["visual"]:
+                        workflow["visual_target"]=viewports.validate(args.get("visualTarget","auto"))
+                    if pictures:
+                        workflow["references"]=vision.batch(s,pictures,["参考图 "+str(i+1) for i in range(len(pictures))])
                     if cmd=="queue":
-                        queue_followup(s,args["text"],access,model=model,execution=execution)
+                        queue_followup(s,args["text"],access,model=model,execution=execution,workflow=workflow)
                     else:
-                        enqueue(s,args["text"],"console",access=access,model=model,execution=execution)
+                        enqueue(s,args["text"],"console",access=access,model=model,execution=execution,workflow=workflow)
                     s["preferred_model"] = model
                     s["preferred_execution"] = s["queue"][-1]["execution"] if cmd=="queue" and s.get("queue") else s["execution"]
                 elif cmd=="startNext":
@@ -489,6 +607,7 @@ class Project:
                 if cmd in {"steer","reply"}:
                     check_instruction_size(s)
             if cmd=="cancel":
+                self.watch_reason = ""
                 self.await_status = 0
                 self.recheck_after_connect = None
                 if self.recovery_reason:
@@ -501,7 +620,8 @@ class Project:
             if cmd=="steer":
                 self.emit("instructionAdded",path=self.store.path,job=s["job"],text=args["text"])
             if cmd in ("submit","reply","queue"):
-                self.emit("submitted",job=s["job"],text=args["text"])
+                extra = dict(taskSubmitted=True,path=self.store.path) if cmd!="reply" and (capable or pictures or args.get("visual")) else {}
+                self.emit("submitted",job=s["job"],text=args["text"],**extra)
             if self.pending and self.pending[0]=="autoConnect":
                 self.connect_request.update(job=s["job"],phase=s["phase"])
         elif cmd == "previewReport":
@@ -515,6 +635,7 @@ class Project:
             if self.pending or self.linked or self.candidate or self.importing:
                 raise ValueError("Wait for the current connection check to finish.")
             self.error = ""
+            self.watch_reason = ""
             self.started = True
             self.disconnected_by_user = False
             self.reset_recovery()
@@ -644,7 +765,8 @@ class Project:
 
     def _desktop(self):
         if self.router.desktop is None:
-            self.router.desktop = Desktop(reuse_reads=True,known_chat_turn=self.store.known_chat_turn)
+            self.router.desktop = Desktop(reuse_reads=True,known_chat_turn=self.store.known_chat_turn,
+                                          allow_upload=lambda pid:self.emit("allowUpload",pid=pid))
         return self.router.desktop
 
     def auto_connect(self):
@@ -659,8 +781,12 @@ class Project:
 
     def reconnect(self, chat):
         state = self.store.read()
+        options = {"idle_only":True} if (self.connect_request or {}).get("idle_only") else {}
+        draft = pending_report_draft(state)
+        if draft and state["chat"]==chat:
+            return self._desktop().reconnect(chat,self.stop,report_draft=(state["last"],draft),**options)
         asked = state.get("asked","") if (state["phase"]=="waiting" or can_recheck(state)) else ""
-        return self._desktop().reconnect(chat,self.stop,asked=asked)
+        return self._desktop().reconnect(chat,self.stop,asked=asked,**options)
 
     def resume_test(self, tag):
         state = self.store.read()
@@ -679,6 +805,7 @@ class Project:
 
     def connect(self, view, *, resume=False, verified=False):
         self.router.bind(view, resume=resume)
+        self.watch_reason = self.error = ""
         self.verified = verified or view.get("verified") is True
         self.linked = True
         self.restore = False
@@ -692,6 +819,8 @@ class Project:
         current = self.store.read()
         if view.get("temporary"):
             raise ValueError("请关闭临时聊天模式并新建任务。")
+        if view.get("hasAttachments"):
+            raise ValueError(TASK_ATTACHMENTS)
         if view["draft"]:
             raise ValueError(TASK_DRAFT)
         if view["busy"]:
@@ -817,6 +946,8 @@ class Project:
             if self.recover_connection(action,e):
                 return True
             reason = str(e)
+            if reason==TASK_DRAFT and can_submit_report(self.store.read()):
+                reason = "Use Submit report to check the saved receipt. GCX will leave any different draft untouched."
             if self.recovery_reason and transient_desktop_error(e):
                 reason = REPLY_DISCONNECTED if self.recovery_reason=="reply" else RECONNECT_FAILED
             self.reset_recovery()
@@ -828,6 +959,7 @@ class Project:
                 self.await_status = 0
                 self.linked = False
                 self.stop.set()
+            self.watch_after_failure(action,e)
             if action=="import":
                 self.emit("error",message=english(e))
             else:
@@ -856,6 +988,8 @@ class Console:
         self.projects = {}
         self.current = None
         self.picked = None
+        self.storage_candidate = self.storage_change = None
+        self.storage_notice = os.environ.pop("GCX_STORAGE_NOTICE","")
         self.automatic = False
         self.usage = UsageMonitor()
         self.scheduler = Scheduler(self.home)
@@ -868,7 +1002,8 @@ class Console:
         self.file_request = self.file_page = None
         self.initial_task = None
         self.emit = lambda *args, **kwargs: None
-        self.installed = bool(CX.is_file() and DELEGATE.is_file() and shutil.which("codex"))
+        self.installed = onboarding.runtime_present()
+        self.setup = onboarding.Setup()
         self.select(workspace)
 
     @property
@@ -895,7 +1030,7 @@ class Console:
             def emit(kind, **payload):
                 if self.current is project:
                     self.emit(kind, **payload)
-            project = Project(store, self.scheduler, emit, lambda: self.automatic)
+            project = Project(store, self.scheduler, emit, lambda: self.automatic, lambda: self.current is project)
             project.open()
         try:
             with store.update() as s:
@@ -938,9 +1073,51 @@ class Console:
     def startup(self):
         self.current.startup(open_chat=self.automatic and not self.current.started)
 
+    def storage_command(self,cmd,args):
+        home = self.home
+        if cmd=="storageOpen":
+            os.startfile(home,"open")
+            return
+        if cmd in ("storagePicked","storageDefault","storageCache"):
+            self.storage_candidate = None
+            target = None
+            if cmd!="storageCache":
+                target = storage.destination(home,args["path"] if cmd=="storagePicked" else storage.root_path())
+            token = secrets.token_hex(16)
+            self.storage_candidate = (token,target)
+            self.emit("storageConfirm",token=token,target=str(target) if target else "",source=str(home))
+            return
+        if cmd=="storageCommit":
+            candidate,self.storage_candidate = self.storage_candidate,None
+            if not candidate or args.get("token")!=candidate[0]:
+                raise ValueError(storage.CHANGED)
+            storage.check_idle(home)
+            if any(p.chat_turn or p.importing or p.candidate for p in self.projects.values()):
+                raise ValueError(storage.BUSY)
+            if not self.can_close():
+                raise ValueError(storage.BUSY)
+            self.storage_change=candidate
+            return
+        if cmd=="storageLimit":
+            storage.set_limit(home,args.get("limit"))
+        if cmd=="storageBackup":
+            storage.snapshot(home)
+        self.emit("storageInfo",**storage.info(home),saved=cmd!="storageInfo")
+
     def handle(self, args):
         cmd = args["cmd"]
-        if cmd=="maintenance":
+        if cmd == "setup":
+            if args.get("path") != self.store.path:
+                raise ValueError("The selected project changed. Please check the folder.")
+            if args.get("action") in ("enter", "later"):
+                if self.setup.phase == "welcome":
+                    self.setup.finish(self, args["action"] == "enter")
+            else:
+                self.setup.request(self, args.get("action"), args.get("component", ""))
+        elif cmd in ("storageInfo","storageOpen","storagePicked","storageDefault","storageCache",
+                   "storageLimit","storageBackup","storageCommit"):
+            self.storage_command(cmd,args)
+        elif cmd=="maintenance":
             self.release.open(args.get("action"))
         elif cmd=="refreshUsage":
             self.usage.refresh(manual=True)
@@ -985,7 +1162,7 @@ class Console:
             future = self.local_pool.submit(task_images,self.store,job,*([focus] if type(focus) is int else []))
             self.image_request = self.current,job,request,future
             future.add_done_callback(lambda _: self.scheduler.wake())
-        elif cmd=="saveImage":
+        elif cmd in ("saveImage","useAsset"):
             # The renderer selects an item, never the source bytes or destination.
             # Save exactly what was displayed, even if a later task rewrote the file.
             page = self.image_page
@@ -996,6 +1173,16 @@ class Console:
                 self.emit("imageSaveResult",status="stale")
                 return
             item = page["images"][index]
+            if cmd=="useAsset":
+                if (not page["job"].startswith("chat-") or not self.current.chat_mode or
+                        self.store.read()["phase"] not in FINAL):
+                    raise ValueError("Finish the current task before adding context.")
+                try:
+                    name=vision.import_asset(self.store.path,item)
+                except OSError:
+                    raise ValueError("Could not add the image. Check for an existing file or a read-only folder.") from None
+                self.emit("assetAdded",path=self.store.path,job=page["job"],name=name)
+                return
             self.emit("saveImage",name=Path(item["name"]).name,src=item["src"],
                       chinese=args.get("language")=="zh-CN")
         elif cmd=="parallelLimit":
@@ -1011,7 +1198,7 @@ class Console:
             if self.current.linked:
                 raise ValueError("Choose a folder from the list or the folder picker.")
             self.select(args["path"])
-        elif cmd in {"project","openProjectFolder","deleteThread"}:
+        elif cmd in {"project","openProjectFolder","deleteThread","clearProjectHistory"}:
             if args.get("path")!=self.store.path:
                 raise ValueError("The selected project changed. Please check the folder.")
             target = args.get("target")
@@ -1019,28 +1206,45 @@ class Console:
             known.update(path for _,path in self.store.recent_projects())
             if cmd=="project" and self.picked:
                 known.add(self.picked)
+            if (cmd in {"project","deleteThread"} and isinstance(target,str)
+                    and target not in known and self.store.has_chat(target,args.get("thread"))):
+                known.add(target)
             if not isinstance(target,str) or not target or target not in known:
                 raise ValueError("Choose a folder from the list or the folder picker.")
-            if cmd=="deleteThread":
+            if cmd in {"deleteThread","clearProjectHistory"}:
+                clear_all = cmd=="clearProjectHistory"
+                project = self.projects.get(os.path.normcase(target))
                 job = args.get("thread")
-                self.store.delete_thread(target,job,args.get("latest"))
-                for project in self.projects.values():
-                    if (project.store.path==target and project.chat_match
-                            and project.chat_match[0]["thread"]==job):
-                        project.chat_match=None
-                        break
+                if clear_all:
+                    if project and (project.chat_turn or project.recheck_after_connect):
+                        raise ValueError("Finish or stop active chats and tasks and empty the queue before clearing history.")
+                    self.store.clear_project_history(target,args.get("count"),args.get("latestJob"),args.get("latest"))
+                    if project:
+                        project.history_from = project.history_before = None
+                    if self.initial_task and self.initial_task[0]==target:
+                        self.initial_task = None
+                else:
+                    self.store.delete_thread(target,job,args.get("latest"))
+                if project and (clear_all or project.history_thread==job):
+                    project.history_thread = ""
+                    project.chat_history_limit = HISTORY_PAGE
+                if project and project.chat_match and (clear_all or project.chat_match[0]["thread"]==job):
+                    project.chat_match = None
                 if target==self.store.path:
-                    if self.file_page and self.file_page["job"]==job:
+                    if self.file_page and (clear_all or self.file_page["job"]==job):
                         self.file_page = None
-                    if self.image_page and self.image_page["job"]==job:
+                    if self.image_page and (clear_all or self.image_page["job"]==job):
                         self.image_page = None
-                    if self.file_request and self.file_request[1]==job:
-                        self.file_request[-1].cancel()
-                        self.file_request = None
-                    if self.image_request and self.image_request[1]==job:
-                        self.image_request[-1].cancel()
-                        self.image_request = None
-                self.emit("toast",message="Conversation deleted from GCX.")
+                if self.file_request and self.file_request[0] is project and (clear_all or self.file_request[1]==job):
+                    self.file_request[-1].cancel()
+                    self.file_request = None
+                if self.image_request and self.image_request[0] is project and (clear_all or self.image_request[1]==job):
+                    self.image_request[-1].cancel()
+                    self.image_request = None
+                if clear_all:
+                    self.emit("historyCleared",path=target)
+                else:
+                    self.emit("toast",message="Conversation deleted from GCX.")
                 return
             if not Path(target).is_dir():
                 raise ValueError("The selected folder is no longer available.")
@@ -1050,15 +1254,20 @@ class Console:
                 except OSError:
                     raise ValueError("Could not open this folder in File Explorer.") from None
             else:
-                self.select(target,args.get("mode"))
                 thread=args.get("thread")
+                if (isinstance(thread,str) and thread.startswith("chat-")
+                        and not self.store.has_chat(target,thread)):
+                    raise ValueError("This conversation changed. Review it before trying again.")
+                self.select(target,args.get("mode"))
+                if self.current.history_thread!=thread:
+                    self.current.chat_history_limit=HISTORY_PAGE
                 self.current.history_thread=thread if isinstance(thread,str) else ""
         else:
             self.current.handle(args)
             # An idle read may have failed while the user was composing.
             # A newly submitted work task should not stay silently offline.
             p = self.current
-            if (cmd in {"submit","queue","steer","reply","approve","startNext","resume"}
+            if (cmd in {"submit","queue","steer","reply","approve","startNext","resume","confirmVisual"}
                     and self.automatic and not p.disconnected_by_user and not p.chat_mode
                     and not p.linked and not p.pending and not p.importing and not p.candidate):
                 state = p.store.read()
@@ -1077,6 +1286,10 @@ class Console:
             self.check_default = time.monotonic()+15
         models = {p:p.execution_model(s,self.local_pool) for p,s in states.items() if p is self.current or s["phase"]=="running"}
         result = self.current.snapshot(states[self.current],models[self.current])
+        result["setup"] = self.setup.snapshot()
+        if self.storage_notice:
+            result["storageNotice"]=self.storage_notice
+            self.storage_notice=""
         if self.release.version:
             result["release"] = self.release.info()
         result["autoConnectEnabled"] = self.automatic and not self.current.disconnected_by_user
@@ -1130,6 +1343,7 @@ class Console:
         self.emit("taskFiles",path=self.store.path,job=job,request=request,limit=MAX_FILES,**public_result(result))
 
     def pulse(self):
+        setup_changed = self.setup.poll(self)
         if self.file_request and self.file_request[-1].done():
             project,job,request,future = self.file_request
             self.file_request = None
@@ -1150,12 +1364,16 @@ class Console:
             if p.suspend_idle_retry(p is self.current):
                 changed = True
         if not changed:
-            self.scheduler.schedule(self.current, self.states())
+            self.scheduler.schedule(self.current,self.states())
         # Give connections and messages priority. Codex quota is independent.
-        self.usage.refresh(desktop_busy=self.scheduler.desktop_busy(self.projects.values()))
-        return changed
+        if self.setup.phase not in ("checking", "welcome"):
+            self.usage.refresh(desktop_busy=bool(self.current.watch_reason and not self.current.chat_mode)
+                               or self.scheduler.desktop_busy(self.projects.values()))
+        return changed or setup_changed
 
     def can_close(self):
+        if self.setup.action == "install":
+            return False
         if any(p.chat_turn or s["phase"] in {"running","sending"} or (p.pending and p.pending[0] in {"bind","codex"})
                for p,s in self.states().items()):
             return False
@@ -1178,6 +1396,27 @@ class Console:
 
 
 def run(workspace=None, *, verify_test=None, resume_chat=False, show_task=None):
+    with storage.access(DATA):
+        console = _run(workspace, verify_test, resume_chat, show_task)
+    if console.storage_change:
+        # The native window, WebView profile, SQLite observer and project locks
+        # must all be released before the storage root can change.
+        target=console.storage_change[1]
+        try:
+            if target is None:
+                storage.clear_cache(DATA)
+                notice="GCX cache cleared."
+            else:
+                storage.migrate(DATA,target)
+                notice="GCX data moved and verified."
+        except Exception as exc:
+            notice="error:"+str(exc)
+        subprocess.Popen([sys.executable,"-B","-X","utf8",ROOT/"console.pyw",console.store.path],
+                         cwd=ROOT,env=dict(os.environ,GCX_STORAGE_NOTICE=notice),
+                         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+
+
+def _run(workspace, verify_test, resume_chat, show_task):
     if not workspace:
         recent = DATA/"recent.txt"
         path = Path(recent.read_text(encoding="utf-8")) if recent.is_file() else None
@@ -1207,3 +1446,4 @@ def run(workspace=None, *, verify_test=None, resume_chat=False, show_task=None):
         main_loop(console)
     finally:
         console.close()
+    return console

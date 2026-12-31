@@ -41,9 +41,10 @@ def exercise(test):
             raise AssertionError((command, result.returncode, result.stdout, result.stderr))
         return result.stdout + result.stderr
 
-    def publish(version, install=True):
+    def publish(version=None, install=True):
         run(sys.executable, "-I", "-B", "-X", "utf8", ROOT / "release/publish.py",
-            "--trial", "--version", version, "--quiet", *(["--install"] if install else []))
+            "--trial", "--quiet", *(["--version", version] if version else []),
+            *(["--install"] if install else []))
 
     def active():
         return json.loads((app/"active.json").read_text("utf-8-sig"))
@@ -51,9 +52,14 @@ def exercise(test):
     def release():
         return app/"versions"/active()["Current"]
 
-    publish("1.0.0")
+    # A clean checkout must build the version in release/VERSION by default.
+    # Keep the simulated upgrade above that floor for the local republish test.
+    baseline = (ROOT/"release/VERSION").read_text("utf-8-sig").strip()
+    prefix, patch = baseline.rsplit(".", 1)
+    upgrade = f"{prefix}.{int(patch)+1}"
+    publish()
     first = active()
-    assert first["Current"].startswith("1.0.0-") and not first["Previous"]
+    assert first["Current"].startswith(baseline+"-") and not first["Previous"]
     assert launcher.is_file() and (test/"Desktop/GCX.lnk").is_file() and (test/"Menu/GCX.lnk").is_file()
     original = [("中文 🐈",)]
     assert history()==original
@@ -62,8 +68,28 @@ def exercise(test):
     assert (backup/"drafts/example").read_bytes()==b"opaque draft"
     assert (backup/"recent.txt").read_bytes()==(home/"recent.txt").read_bytes()
     print("PASS initial install and SQLite, recent project and draft backups", flush=True)
-    publish("1.0.1", install=False)
-    package = test/"artifacts/GCX-Setup-1.0.1.exe"
+    run(release()/"runtime/python.exe", "-B", "-X", "utf8", "-c", """
+import os
+from pathlib import Path
+profile=Path(os.environ["GCX_TRIAL"])/"isolated-user"
+profile.mkdir()
+for key in ("USERPROFILE","APPDATA","LOCALAPPDATA","PATH"):
+    os.environ[key]=str(profile)
+from gcx import onboarding, setup_install
+import gcx_dispatch
+assert gcx_dispatch.CX.is_relative_to(profile) and gcx_dispatch.DELEGATE.is_relative_to(profile)
+assert onboarding.check()==dict(gemini="missing",codex="missing",bridge="missing")
+setup_install.install("bridge")
+assert onboarding.check()==dict(gemini="missing",codex="missing",bridge="ready")
+assert gcx_dispatch.load(gcx_dispatch.CX).DELEGATE_SCRIPT==gcx_dispatch.DELEGATE
+delegate=gcx_dispatch.load(gcx_dispatch.DELEGATE)
+gcx_dispatch.configure(delegate,"","")
+cmd,stdin,env=delegate.build_invocation("codex","offline",profile,"text",None,"read",None)
+assert "read-only" in cmd and stdin=="text" and not env
+""")
+    print("PASS clean profile detection and offline GCX adapters in isolated Python", flush=True)
+    publish(upgrade, install=False)
+    package = test/f"artifacts/GCX-Setup-{upgrade}.exe"
     corrupt = test/"damaged.exe"
     payload = bytearray(package.read_bytes())
     index = payload.index(b"PK\x03\x04") + 140
@@ -79,10 +105,10 @@ def exercise(test):
         try:
             run(package, "--quiet")
             second = active()
-            assert second["Current"].startswith("1.0.1-") and second["Previous"] == first["Current"]
+            assert second["Current"].startswith(upgrade+"-") and second["Previous"] == first["Current"]
             assert running.poll() is None and (first_dir/"native/gcx-host/GCX.exe").is_file()
             assert history()==original
-            assert "较新" in run(test/"artifacts/GCX-Setup-1.0.0.exe", "--quiet", success=False)
+            assert "较新" in run(test/f"artifacts/GCX-Setup-{baseline}.exe", "--quiet", success=False)
             assert active()==second
             print("PASS live update, old process preserved and stale setup refused", flush=True)
             with closing(sqlite3.connect(db)) as conn:

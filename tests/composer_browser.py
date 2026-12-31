@@ -82,7 +82,7 @@ def check_reply_drafts(page, deliver, last, projects):
     assert page.input_value("#entry")=="Chat draft"
     page.click("#workMode")
     assert page.input_value("#entry")=="" and page.locator("#send[data-do=stopWork]").is_enabled()
-    assert page.locator("#steerTask").is_disabled() and page.locator("#queueTask").is_disabled()
+    assert page.locator("#stopDraft").is_hidden() and page.locator("#queueTask").is_disabled()
     assert page.get_attribute("#rights","data-access")=="ask"
 
 
@@ -410,15 +410,22 @@ def exercise(browser, locale, width, height):
         assert page.locator("#rights").get_attribute("data-access")=="ask"
         assert page.locator("#send[data-do=stopWork]").is_enabled() and page.locator("#send svg").is_hidden()
         assert page.eval_on_selector("#send","b=>getComputedStyle(b,'::after').width")=="12px"
-        assert page.locator("header :is(#pause,#cancel)").count()==0
-        assert page.locator("#composer #pause").is_visible()
+        assert page.locator("#pause, [data-do=pause], header #cancel").count()==0
+        assert page.locator("#composer .send-controls button:visible").count()==1
         assert page.locator("#cancel").is_hidden()
         assert page.locator("#send").get_attribute("aria-label")==("停止任务" if locale=="zh-CN" else "Stop task")
         assert page.evaluate("""()=>{
-          const [box,pause,send,rights]=['composer','pause','send','rights'].map(id=>document.getElementById(id).getBoundingClientRect());
-          return rights.right<=pause.left && pause.right<=send.left && send.right<=box.right &&
-            Math.abs(pause.top-send.top)<2 && document.querySelector('#workSend').getBoundingClientRect().bottom<=innerHeight;
+          const [box,send,rights]=['composer','send','rights'].map(id=>document.getElementById(id).getBoundingClientRect());
+          return rights.right<=send.left && send.right<=box.right &&
+            Math.abs(rights.top-send.top)<2 && document.querySelector('#workSend').getBoundingClientRect().bottom<=innerHeight;
         }"""),phase
+        page.fill("#entry","更新标题")
+        assert page.locator("#send[data-do=steerTask]").is_enabled() and page.locator("#send svg").is_visible()
+        assert page.get_attribute("#send","aria-label")==("提交补充指令" if locale=="zh-CN" else "Send instruction")
+        assert page.locator("#stopDraft").is_visible() and page.locator("#cancel").is_hidden()
+        page.fill("#entry","  \n ")
+        assert page.locator("#send[data-do=stopWork]").is_enabled() and page.locator("#stopDraft").is_hidden()
+        page.fill("#entry","")
     deliver(**thread,phase="running")
     before=page.evaluate("messages.length")
     page.press("#entry","Enter")
@@ -427,36 +434,69 @@ def exercise(browser, locale, width, height):
     page.press("#entry","Shift+Enter")
     assert page.evaluate("messages.length")==before
     page.fill("#entry","保持原有布局")
-    page.click("#send")
+    page.click("#stopDraft")
     assert page.locator("#modalFoot .danger").is_visible() and page.evaluate("messages.length")==before
     page.keyboard.press("Escape")
     assert page.input_value("#entry")=="保持原有布局"
-    page.click("#pause")
-    assert last()["cmd"]=="pause"
+    # Tasks paused outside the composer can still resume from the status bar.
     deliver(**thread,phase="running",paused=True)
-    page.click("#pause")
+    assert page.locator("#composer .send-controls button:visible").count()==1
+    assert page.locator("#send[data-do=steerTask]").is_enabled()
+    page.click("#actionBar button")
     assert last()["cmd"]=="resume"
     deliver(**thread,phase="running")
     if "--screenshots" in sys.argv:
         page.locator("#work").screenshot(path=str(ROOT/".build"/f"instruction-{locale}-{width}.png"))
-    page.press("#entry","Enter")
+    page.click("#send")
     assert last()==dict(cmd="steer",text="保持原有布局",path=state["path"],job="b",phase="running")
-    assert not page.locator("#entry").is_editable()
+    assert not page.locator("#entry").is_editable() and page.locator("#send").is_disabled()
     page.evaluate("path=>deliver({type:'instructionAdded',path,job:'b',text:'保持原有布局'})",state["path"])
-    deliver(**thread,phase="running",pendingInstructions=1)
+    note=dict(history[0],id=4,kind="Task instruction",text="保持原有布局")
+    with_note=dict(thread,events=history+[note])
+    deliver(**with_note,phase="running",pendingInstructions=1,pendingInstructionIds=[4])
     assert page.input_value("#entry")=="" and "1" in page.inner_text("#workHint")
+    assert page.locator("#send[data-do=stopWork]").is_enabled()
+    withdraw=page.locator("#feed .withdraw-instruction")
+    assert withdraw.is_visible() and withdraw.inner_text()==("撤回" if locale=="zh-CN" else "Withdraw")
+    assert page.locator("#feed .instruction-pending").is_visible()
+    withdraw.click()
+    assert last()==dict(cmd="withdrawInstruction",path=state["path"],job="b",phase="running",id=4)
+    assert withdraw.is_disabled() and page.input_value("#entry")==""
+    page.evaluate("path=>deliver({type:'instructionWithdrawn',path,job:'b',id:4,text:'保持原有布局'})",state["path"])
+    removed=dict(note,kind="",role="system",author="GCX",text="Instruction withdrawn.")
+    deliver(**dict(thread,events=history+[removed]),phase="running",pendingInstructionIds=[])
+    assert page.input_value("#entry")=="保持原有布局" and page.locator("#send[data-do=steerTask]").is_enabled()
+    assert withdraw.count()==0 and "保持原有布局" not in page.inner_text("#feed")
     page.fill("#entry","Use dark mode")
-    page.click("#steerTask")
+    page.press("#entry","Enter")
     assert last()["cmd"]=="steer" and last()["text"]=="Use dark mode"
     page.evaluate("path=>deliver({type:'instructionAdded',path,job:'b',text:'Use dark mode'})",state["path"])
+    notes=dict(thread,events=history+[removed,dict(note,id=5,text="Use dark mode"),dict(note,id=6)])
+    deliver(**notes,phase="running",pendingInstructions=2,pendingInstructionIds=[5,6])
+    assert withdraw.count()==2
+    page.fill("#entry","Keep my unsent draft")
+    withdraw.last.click()
+    assert last()["id"]==6
+    page.evaluate("path=>deliver({type:'instructionWithdrawn',path,job:'b',id:6,text:'保持原有布局'})",state["path"])
+    assert page.input_value("#entry")=="Keep my unsent draft"
+    remaining=dict(thread,events=notes["events"][:-1]+[dict(removed,id=6)])
+    deliver(**remaining,phase="report",pendingInstructions=1,pendingInstructionIds=[5])
+    assert withdraw.count()==1
+    # Claiming the batch does not append an event. The old controls must still disappear.
+    deliver(**remaining,phase="sending",pendingInstructions=0,pendingInstructionIds=[])
+    assert withdraw.count()==0 and page.locator("#feed .instruction-pending").count()==0
+    deliver(**thread,phase="report",canSteer=False)
+    assert page.locator("#send").is_disabled() and page.locator("#queueTask").is_enabled()
+    page.fill("#entry","")
+    deliver(**thread,phase="running")
     page.click("#send")
     page.click("#modalFoot .danger")
     assert last()==dict(cmd="cancel",path=state["path"],job="b",phase="running")
     deliver(**thread,phase="running",paused=True,cancel_after=True)
-    assert page.locator("#pause").is_hidden() and page.locator("#send").is_disabled()
+    assert page.locator("#actionBar button").count()==0 and page.locator("#send").is_disabled()
     page.fill("#entry","Do not send")
     page.press("#entry","Enter")
-    assert last()["cmd"]=="cancel" and page.locator("#steerTask").is_disabled()
+    assert last()["cmd"]=="cancel" and page.locator("#send").is_disabled() and page.locator("#stopDraft").is_hidden()
     deliver(**thread,phase="running")
     page.fill("#entry","Next task")
     page.click("#rights")
@@ -495,6 +535,7 @@ def exercise(browser, locale, width, height):
     assert last()["cmd"]=="unqueue" and last()["id"]=="one"
     deliver(**thread,phase="waiting",confirming=True)
     assert ("确认 Gemini" if locale=="zh-CN" else "Checking delivery") in page.inner_text("#actionBar")
+    assert ("无需再次发送" if locale=="zh-CN" else "No need to send again") in page.inner_text("#actionBar")
     deliver(**thread,phase="waiting",confirming=True,rechecking=True)
     assert ("核对原回复" if locale=="zh-CN" else "Checking the original reply") in page.inner_text("#actionBar")
     deliver(**thread,phase="waiting",recovering=True,recoveryReason="reply",recoveryAttempt=1)

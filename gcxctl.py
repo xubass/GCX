@@ -35,7 +35,8 @@ if __name__ == "__main__" and (release := installed_cli()):
 
 
 from gcx.state import Store, control, enqueue
-from gcx.adapters import CX, DELEGATE, ROOT, DEFAULT_MODEL, TASK_MODELS, Codex, Desktop, build
+from gcx import knowledge, storage
+from gcx.adapters import CX, DELEGATE, ROOT, DATA, DEFAULT_MODEL, TASK_MODELS, Codex, Desktop, build
 from gcx.instance import launch
 from gcx.execution import EFFORTS, STRATEGIES
 from gcx.outputs import public_result, task_files
@@ -64,6 +65,15 @@ def main():
     ops = parser.add_subparsers(dest="op", required=True)
     ops.add_parser("doctor").add_argument("--desktop", action="store_true", help="检查桌面端控件，不返回消息内容")
     ops.add_parser("usage", help="只读查询 Gemini 桌面端和 Codex CLI 的账号额度，不发送消息")
+    data = ops.add_parser("storage", help="查看存储路径、调整备份数量或离线迁移全部本机数据")
+    change = data.add_mutually_exclusive_group()
+    change.add_argument("--move", type=Path,help="迁移到新目录或空目录，需要先完全退出 GCX")
+    change.add_argument("--restore-default", action="store_true",help="迁回默认目录")
+    change.add_argument("--keep",type=int,help="自动备份保留数量，1 至 100")
+    change.add_argument("--backup",action="store_true",help="立即创建并校验本地快照")
+    memory = ops.add_parser("memory", help="管理当前工作区的后台项目记忆，不启动模型")
+    memory.add_argument("action", choices=("status","on","off","clear"), nargs="?", default="status",
+                        help="查看是否启用、开启、关闭或清空本项目记忆（含旧版笔记）")
     for op in ("open", "status", "pause", "resume", "cancel", "install-skill", "cx"):
         ops.add_parser(op)
     report = ops.add_parser("submit-report", help="在 GCX 工作模式下提交已确认未发出的本地回执")
@@ -80,6 +90,19 @@ def main():
             sub.add_argument("--strategy",choices=STRATEGIES,default="standard")
         sub.add_argument("--no-open", action="store_true", help="仅入队，不启动控制台")
     args = parser.parse_args()
+    if args.op=="storage" and (args.move or args.restore_default):
+        return storage.migrate(DATA,args.move or storage.root_path())
+    with storage.access(DATA):
+        return execute(args)
+
+
+def execute(args):
+    if args.op=="storage":
+        if args.keep is not None:
+            storage.set_limit(DATA,args.keep)
+        if args.backup:
+            storage.snapshot(DATA)
+        return storage.info(DATA)
     if args.op == "usage":
         from gcx.usage import READERS, sample
         return {name:sample(reader) for name, reader in READERS.items()}
@@ -92,6 +115,9 @@ def main():
             result["controls"] = {k:v for k,v in Desktop().inspect().items() if k not in ("title","chat","last")}
         return result
     store = Store(args.workspace)
+    if args.op=="memory":
+        with store.update() as s:
+            return {"workspace":store.path, **knowledge.configure(s,args.action)}
     if args.op == "cx":
         data = Codex(store.path).pull()
         return {k:data.get(k) for k in ("workspace","codex_session_id","goal","milestones","latest_summary")}

@@ -228,20 +228,20 @@ function useCurrentProject(forTask) {
   }
   const start=()=>{
     if(s.active) return useCurrentProject(forTask);
-    if(forTask) {entry.value="";draftAccess="ask"}
+    if(forTask) {entry.value="";draftAccess="ask";collaboration.clear(s.path)}
     selectTask("");
     setExpanded(false);
     entry.focus();
     toast(t("Selected {name}. Enter your task below.",{name:s.name}));
   };
-  if(forTask && entry.value.trim()) {
+  if(forTask && (entry.value.trim()||collaboration.hasDraft(s.path))) {
     confirmBox(t("Start a new task?"),[info(t("Your unsent draft will be cleared."))],t("New task"),start);
   } else start();
 }
 
 function requestProject(target,forTask=false,job="") {
   if(modal.open) closeModal();
-  if(target===s.path) return useCurrentProject(forTask);
+  if(target===s.path&&!job) return useCurrentProject(forTask);
   if(!canSwitch())return warn(t("Wait for the current request to finish, then choose a project."));
   nextProject={target,forTask,job};
   post("project",{target,thread:job||undefined,mode:job?(isChat(job)?"chat":"work"):forTask?(chatMode?"chat":"work"):undefined});
@@ -300,6 +300,7 @@ function connectionLabel() {
     return s.chatLinked?t("Connected"):t("Not connected");
   }
   if(s.recovering)return s.recoveryReason==="busy"?t("Waiting for Gemini"):t("Reconnecting…");
+  if(s.watchReason)return t("Auto-checking");
   if(s.busy==="inspect") return t("Checking…");
   if(s.busy==="bind"||connecting()) return t("Connecting…");
   if(s.error) return t("Check connection");
@@ -308,6 +309,21 @@ function connectionLabel() {
 
 function connecting() {
   return s.recovering || s.busy==="reconnect" || s.busy==="autoConnect";
+}
+
+function connectionIssue() {
+  switch(s.watchReason){
+    case "attachments":return t("Gemini has unsent attachments. Remove any leftover images from the original chat. GCX will check again automatically.");
+    case "draft":return s.canSubmitReport?t("Use Submit report to check the saved receipt. GCX will leave any different draft untouched."):
+      t("Save your Gemini draft and clear the input. GCX will check again automatically.");
+    case "home":return t("GCX is reopening the saved task from the empty Gemini chat.");
+    case "usage":return t("GCX will return to the saved task when the Gemini usage page is in the background.");
+    case "chat":return t("GCX leaves other chats untouched. Return to the original task or leave an empty Gemini chat in the background.");
+    case "changed":return t("The last message changed. GCX is waiting for the original turn and has not sent anything.");
+    case "busy":return t("Gemini is busy. GCX will reconnect automatically.");
+    case "connection":return t("GCX will check for the original Gemini task in the background.");
+    default:return statusText(s.error);
+  }
 }
 
 function recoveryMessage() {
@@ -346,7 +362,8 @@ function services() {
   panel.id="servicePane";
   const manual=btn("","secondary",()=>{
     if(s.busy) return;
-    if(s.linked) {closeModal();post("disconnect");}
+    if(s.watchReason) {closeModal();post("stopConnect");}
+    else if(s.linked) {closeModal();post("disconnect");}
     else post("inspect");
   });
   manual.id="manualAction";
@@ -413,7 +430,7 @@ function refreshServices() {
   const panel=$("servicePane");
   if(!modal.open||!panel)return;
   const key=JSON.stringify([language,s.path,s.busy,s.connectStep,s.verified,s.linked,s.savedChat,s.chat,s.error,s.installed,s.session,s.active,s.phase,s.model,s.taskMode,s.codexDefault,s.codexModel,
-    s.recovering,s.recoveryAttempt,s.recoveryReason,s.waitingForProject,s.canRecheck]);
+    s.recovering,s.recoveryAttempt,s.recoveryReason,s.watchReason,s.waitingForProject,s.canRecheck]);
   if(panel.dataset.state===key)return;
   panel.dataset.state=key;
   const expanded=panel.querySelector("details")?.open;
@@ -427,9 +444,9 @@ function refreshServices() {
   const action=$("serviceAction"),manual=$("manualAction");
   const checking=connecting();
   const resume=needsOriginalChat();
-  manual.hidden=checking||(!s.linked && resume);
+  manual.hidden=checking||(!s.linked && resume && !s.watchReason);
   manual.disabled=!!s.busy;
-  manual.textContent=s.linked?t("Disconnect"):t("Use current task");
+  manual.textContent=s.watchReason?t("Stop checking"):s.linked?t("Disconnect"):t("Use current task");
   action.className=checking?"secondary":"primary";
   action.disabled=checking?s.connectStep==="stopping":!!s.busy;
   if(checking) {
@@ -445,10 +462,12 @@ function refreshServices() {
   else if(s.linked)action.textContent=t("Done");
   else if(s.savedChat)setButton(action,"link-2",t("Reconnect"));
   else setButton(action,resume?"link-2":"sparkles",resume?t("Check current chat"):t("Create and connect"));
-  if(s.error)panel.append(info(statusText(s.error),"service-error"));
+  if(s.error||s.watchReason)panel.append(info(connectionIssue(),"service-error"));
   if(!s.linked) {
     const note=el("div","connect-guide");
-    if(s.savedChat){
+    if(s.watchReason){
+      note.append(info(t("GCX checks every 5 seconds while idle. It won’t send or clear your draft.")));
+    }else if(s.savedChat){
       note.append(info(t("GCX will check this project’s saved chat before continuing.")));
       if(!resume)note.append(btn(t("Create and connect"),"secondary",()=>confirmBox(t("Create and connect"),
         [info(t("GCX starts a Gemini task and sends one test message. It connects only when the reply code matches."))],
@@ -835,6 +854,7 @@ function help() {
 const applyTemplate = bindTemplate(document.body);
 const drawUsage = setupUsage();
 const drawTurnHistory = setupTurnHistory();
+const chatRail = setupChatRail();
 
 
 function buildGroups() {
@@ -849,6 +869,8 @@ function buildGroups() {
   groups=Array.from(byJob.values()).sort((a,b)=>b.latest-a.latest);
   for (const group of groups) {
     if(group.job===s.job && s.goal) group.title=s.goal;
+    const chat=chatRail.find(group.job);
+    if(chat)group.title=chatRail.title(chat);
     // A page can start in the middle of a task. Never use report text as its title.
     group.title=(group.title||t("Task")).replace(/\s+/g," ").trim();
   }
@@ -904,18 +926,20 @@ $("workMode").onclick=()=>{
 };
 
 function searchTasks() {
+  if(chatMode)return chatRail.search();
   const q=el("input");q.id="query";q.placeholder=t("Search in {name}",{name:s.name});q.autocomplete="off";
   const list=el("div");list.id="results";
   function filter(){
     const value=q.value.trim().toLowerCase();
-    let items=groups.filter(g=>!value || g.events.some(e=>eventText(e).toLowerCase().includes(value)));
+    const tasks=groups.filter(g=>!isChat(g.job));
+    const items=tasks.filter(g=>!value || g.events.some(e=>eventText(e).toLowerCase().includes(value)));
     list.replaceChildren(...items.map(g=>option("message-square",g.title, new Date(g.at).toLocaleString(language),
       ()=>{closeModal();selectTask(g.job)},g.job===selected)));
-    if(!items.length)list.append(info(groups.length?t("No matching tasks."):t("No tasks in this project yet."),"empty-label"));
+    if(!items.length)list.append(info(tasks.length?t("No matching tasks."):t("No tasks in this project yet."),"empty-label"));
   }
   q.oninput=filter;
   q.onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)list.querySelector("button")?.click()};
-  show(chatMode?t("Search chats"):t("Search tasks"),[q,list]);
+  show(t("Search tasks"),[q,list]);
   filter();q.focus();
 }
 function desktopWait(p) {
@@ -930,7 +954,7 @@ function desktopWait(p) {
     ?t("Waiting for Gemini to finish the previous task."):t("Waiting for Gemini to finish the current turn.");
 }
 function projectStatus(p) {
-  const warn=p.paused||(!p.recovering&&(p.attention||["error","approve","question","held"].includes(p.phase)));
+  const warn=p.paused||(!p.recovering&&(p.attention||["error","approve","question","held","visual"].includes(p.phase)));
   const waiting=!warn&&desktopWait(p);
   const label=p.paused?t("Paused"):p.recovering?t("Reconnecting…"):p.attention?t("Check connection"):
     waiting?t("Waiting for Gemini"):p.connecting?t("Connecting…"):
@@ -988,7 +1012,7 @@ function showProject(p,job=""){
   if(!entry.disabled)entry.focus({preventScroll:true});
 }
 function projectRows(p){
-  return p.current?groups:(s.threads?.[p.path]?.items||[]);
+  return (p.current?groups:(s.threads?.[p.path]?.items||[])).filter(g=>!isChat(g.job));
 }
 function deleteThread(p,g){
   const request={path:s.path,target:p.path,thread:g.job,latest:g.latest};
@@ -1004,6 +1028,41 @@ function deleteThread(p,g){
 }
 function projectCount(p){
   return s.threads?.[p.path]?.count??(p.current?groups.length:0);
+}
+function chatCountLabel(count){
+  return count===1?t("1 chat"):t("{n} chats",{n:count});
+}
+function projectHistoryLabel(p,count){
+  const tasks=s.threads?.[p.path]?.workCount;
+  if(tasks==null||!tasks)return chatCountLabel(count);
+  const label=tasks===1?t("1 task"):t("{n} tasks",{n:tasks});
+  return count===tasks?label:label+" · "+chatCountLabel(count-tasks);
+}
+function savedChatDrafts(path){
+  return [...chatDrafts.keys()].filter(key=>{
+    const [project,job]=JSON.parse(key);
+    return project===path&&job;
+  });
+}
+function clearProjectHistory(p,count,newest){
+  projectMenu.hidePopover();
+  // Use the revision displayed in the menu, even if a newer state arrives
+  // before the user confirms. The store checks it inside the write transaction.
+  const request={path:s.path,target:p.path,count,latestJob:newest.job,latest:newest.latest};
+  const cancel=btn(t("Cancel"),"secondary",()=>closeModal());
+  const remove=btn(t("Clear history"),"danger",()=>{
+    closeModal(false);
+    post("clearProjectHistory",request);
+  });
+  const content=[
+    pair(p.name+" · "+projectHistoryLabel(p,count),p.path,"folder"),
+    info(t("GCX will delete all chats and work tasks in this project, including local images and file records. This cannot be undone."),"history-warning")
+  ];
+  if(savedChatDrafts(p.path).length)
+    content.push(info(t("Other chats in this project have unsent drafts. Clearing history will delete those drafts too.")));
+  content.push(info(t("Project memory, project files and the original conversations in Gemini and Codex will be kept."),"small"));
+  show(t("Clear this project's chat history?"),content,[cancel,remove]);
+  cancel.focus({preventScroll:true});
 }
 function alignRailMenu(menu,anchor){
   const r=anchor.getBoundingClientRect();
@@ -1089,7 +1148,14 @@ function projectDetails(p,line){
   heading.title=p.name;
   const count=projectCount(p);
   const chats=el("div","menu-count");
-  chats.append(icon("message-square"),document.createTextNode(count===1?t("1 chat"):t("{n} chats",{n:count})));
+  chats.append(icon("message-square"),document.createTextNode(projectHistoryLabel(p,count)));
+  const history=s.threads?.[p.path];
+  const newest=history?.newest||history?.items[0]||projectRows(p)[0];
+  const busy=p.active||p.chatPending||p.queueCount||(p.current&&(s.active||s.chatPending||s.queue?.length));
+  const clear=btn(t("Clear chat history"),"menu-clear-history",()=>clearProjectHistory(p,count,newest),"trash");
+  clear.setAttribute("aria-haspopup","dialog");
+  clear.disabled=!count||!newest||!!busy;
+  if(busy)clear.title=t("Finish or stop active chats and tasks and empty the queue before clearing history.");
   const folderRow=el("div","menu-folder-row");
   const path=btn("","menu-path",()=>openProjectFolder(p),"folder");
   const label=el("span","",p.path);
@@ -1103,7 +1169,7 @@ function projectDetails(p,line){
   });
   folderRow.append(path,copy);
   projectMenu.replaceChildren(heading,chats,el("hr"),folderRow,el("hr"),
-    btn(t("Edit project"),"menu-edit",()=>editProject(p),"settings"));
+    btn(t("Edit project"),"menu-edit",()=>editProject(p),"settings"),clear);
   projectMenu.showPopover();
   alignRailMenu(projectMenu,line);
   pin.focus({preventScroll:true});
@@ -1127,7 +1193,7 @@ function drawProjects() {
     (prefs.byName?a.name.localeCompare(b.name,language):latest(b)-latest(a)));
   for(const p of projects) {
     const line=el("div","project-line");
-    const rows=projectRows(p),count=projectCount(p);
+    const rows=projectRows(p),count=s.threads?.[p.path]?.workCount??projectCount(p);
     const b=btn("","project",()=>showProject(p));
     b.append(el("span","truncate",p.name));
     b.title=p.path;
@@ -1163,7 +1229,6 @@ function drawProjects() {
       const active=p.current&&g.job===selected;
       const row=btn("","task"+(active?" selected":""),()=>showProject(p,g.job));
       const title=g.title||t("Task");
-      if(isChat(g.job))row.append(icon("message-square","chat-badge"));
       row.append(el("span","truncate",title));
       row.title=title;
       if(active)row.setAttribute("aria-current","page");
@@ -1172,8 +1237,8 @@ function drawProjects() {
         dot.title=t("New result");
         row.append(dot);
       }
-      const locked=p.current?g.job===s.chatPending||g.job===s.job&&(s.active||s.queueReady):
-        g.job===p.chatPending||p.active&&(p.workJob?g.job===p.workJob:g===rows[0]);
+      const locked=p.current?g.job===s.job&&(s.active||s.queueReady):
+        p.active&&(p.workJob?g.job===p.workJob:g===rows[0]);
       const remove=smallIcon("trash",locked?t("Finish or stop this task before deleting the conversation."):
         t("Delete {name}",{name:title}),()=>deleteThread(p,g));
       remove.disabled=!!locked;
@@ -1183,7 +1248,7 @@ function drawProjects() {
       item.append(row,remove);
       rail.append(item);
     }
-    if(p.current&&s.historyBefore&&(expanded||count<=3)){
+    if(p.current&&s.historyBefore&&count&&(expanded||count<=3)){
       const before=s.historyBefore;
       rail.append(btn(t("Load earlier history"),"more-tasks load-history",()=>{
         expandedProjects.add(p.path);
@@ -1205,7 +1270,7 @@ function drawProjects() {
 const phases = {
   queued:"Queued",sending:"Sending",waiting:"Gemini is planning",approve:"Review required",
   run:"Waiting for Codex",running:"Codex is working",report:"Ready to report",
-  question:"Your input is needed",held:"Review the report",done:"Completed",cancelled:"Cancelled",error:"Needs attention"
+  question:"Your input is needed",held:"Review the report",visual:"Submit report",done:"Completed",cancelled:"Cancelled",error:"Needs attention"
 };
 function phaseLabel(){
   if(s.cancel_after)return t("Stopping");
@@ -1232,6 +1297,7 @@ function drawFeed(group) {
   const pending=group&&isChat(group.job)&&s.chatPending===group.job;
   const rereading=(pending||(s.recovering&&s.canRecheck&&group?.job===s.job))&&group?.events.at(-1)?.role==="issue";
   const key=JSON.stringify([language,s.path,group?.job,group?.events[0]?.id,group?.events.at(-1)?.id,finished,approving,rereading,
+    group?.job===s.job?s.pendingInstructionIds:null,
     group&&isChat(group.job)?group.events.at(-1)?.text?.length:null,
     group?.job===s.job && s.phase==="running"?[s.step,s.outputRevision,s.expectedFile]:null,
     group?.events.findLast(e=>e.codexModel)?.codexModel]);
@@ -1258,6 +1324,14 @@ function drawFeed(group) {
     visible={...group,events:group.events.slice(0,end+1)};
   }
   replies.render(feed,visible,finished,opened,approving);
+  const chat=chatRail.find(group.job);
+  if(chat&&group.events[0].id>chat.first){
+    const earlier=btn(t("Load earlier messages"),"secondary earlier-messages",()=>{
+      earlier.disabled=true;
+      post("loadChatHistory",{thread:group.job});
+    });
+    feed.prepend(earlier);
+  }
   if(pending)replies.updateChatActivity(feed,s,opened);
   if(preview)replies.updatePreview(feed,preview);
   replies.requestFiles(group);
@@ -1293,7 +1367,8 @@ function send(intent="") {
   if(chatMode)post("chatSubmit",{thread:selected,text:entry.value,chatModel:s.chatModel||""});
   else if(replyMode(s))post("reply",{text:entry.value,tag:s.tag??null,step:s.step??null});
   else if(working()&&intent!=="queue")post("steer",{text:entry.value});
-  else post(queueMode()?"queue":"submit",{text:entry.value,permission:draftAccess,model:nextModel(),execution:nextExecution()});
+  else post(queueMode()?"queue":"submit",{text:entry.value,permission:draftAccess,model:nextModel(),
+    execution:nextExecution(),...collaboration.submission()});
   updateComposer();
 }
 function elapsed(start) {
@@ -1403,36 +1478,25 @@ function askCancel(){
     post("cancel",{job,path});
   },true);
 }
-function updateWorkControls(){
+function updateWorkControls(hasText){
   const live=!chatMode&&s.active&&selected===s.job;
-  const pause=$("pause"),resume=!!s.paused;
-  pause.hidden=!live||!!s.cancel_after;
-  if(!pause.hidden){
-    if(pause.dataset.resume!==String(resume)){
-      pause.dataset.resume=String(resume);
-      pause.replaceChildren(icon(resume?"play":"pause"));
-    }
-    pause.title=resume?t("Resume"):t("Pause");
-    pause.setAttribute("aria-label",pause.title);
-    pause.disabled=saving;
-  }
   // When a question needs an answer, keep the regular submit arrow and
   // provide a separate stop button next to it.
   $("cancel").hidden=!live||!replyMode(s)||!!s.cancel_after;
   $("cancel").disabled=saving;
   $("workSend").hidden=!working();
   if(!working())return;
-  const empty=saving||!entry.value.trim(), steer=$("steerTask"),queue=$("queueTask");
-  const key=prefs.enter?"Enter":"Ctrl + Enter";
-  queue.disabled=empty;
+  // Keep Stop available without displacing the draft or duplicating the arrow.
+  $("stopDraft").hidden=!hasText||!!s.cancel_after;
+  $("stopDraft").disabled=saving;
+  const queue=$("queueTask");
+  queue.disabled=saving||!hasText;
   queue.title=t("Your next task will run after this one finishes.");
-  steer.disabled=empty||!canSteer();
-  steer.querySelector("kbd").textContent=key;
-  steer.title=t("Add instruction")+" ("+key+")";
   const pending=s.pendingInstructions||0;
   const hint=s.cancel_after?t("Stopping…"):
-    pending?t("{n} pending · Applies at the next step",{n:pending}):
     !canSteer()?t("Use Add to queue for a separate task."):
+    hasText?t("{key} to send an instruction",{key:prefs.enter?"Enter":"Ctrl + Enter"}):
+    pending?t("{n} pending · Applies at the next step",{n:pending}):
     s.paused?t("Instructions apply when you resume."):
     t("Instructions apply at the next step.");
   if($("workHint").textContent!==hint)$("workHint").textContent=hint;
@@ -1505,12 +1569,14 @@ function updateComposer() {
   $("workMode").setAttribute("aria-pressed",String(!chatMode));
   $("chatMode").disabled=$("workMode").disabled=saving||s.busy==="connectChat";
   $("chatProvider").hidden=!chatMode;
+  collaboration.update();
   $("import").hidden=chatMode||!!s.active;
   for(const id of ["modelChoice","codexChoice","strategyChoice","rights"])$(id).hidden=chatMode;
   $("projectChoice").disabled=!canSwitch();
   entry.setAttribute("aria-label",chatMode?t("Message Gemini…"):t("Task description"));
   $("send").dataset.do="send";
-  updateWorkControls();
+  const hasText=!!entry.value.trim();
+  updateWorkControls(hasText);
   if(chatMode)return updateChatComposer();
   const history=selected && selected!==s.job;
   const busy=!!(s.busy||s.recovering);
@@ -1532,15 +1598,21 @@ function updateComposer() {
       entry.placeholder=t("Add instructions for this task…");
       entry.setAttribute("aria-label",t("Add instruction"));
     }
-    sendButton.dataset.do="stopWork";
-    sendButton.disabled=saving||!!s.cancel_after;
-    sendButton.title=s.cancel_after?t("Stopping…"):t("Stop task");
+    if(hasText&&!s.cancel_after){
+      sendButton.dataset.do="steerTask";
+      sendButton.disabled=saving||!canSteer();
+      sendButton.title=canSteer()?t("Send instruction"):t("Use Add to queue for a separate task.");
+    }else{
+      sendButton.dataset.do="stopWork";
+      sendButton.disabled=saving||!!s.cancel_after;
+      sendButton.title=s.cancel_after?t("Stopping…"):t("Stop task");
+    }
   }else{
-    sendButton.disabled=entry.disabled||saving||!entry.value.trim()||(replyMode(s)&&s.paused);
+    sendButton.disabled=entry.disabled||saving||!hasText||(replyMode(s)&&s.paused);
     sendButton.title=(queue?t("Add to queue"):s.linked?t("Send"):autoConnect?t("Connect and send"):t("Queue locally"))+(prefs.enter?" (Enter)":" (Ctrl+Enter)");
   }
   sendButton.setAttribute("aria-label",sendButton.title);
-  $("prompts").hidden=!prefs.prompts||!!selected||entry.value.trim().length>0||$("composer").classList.contains("expanded");
+  $("prompts").hidden=!prefs.prompts||!!selected||hasText||$("composer").classList.contains("expanded");
   $("import").disabled=s.importing||s.active||busy;
   $("import").replaceChildren(s.importing?icon("loader-circle","spin"):icon("plus"));
   updateAccess();
@@ -1572,12 +1644,23 @@ function updateComposer() {
     if(s.cancel_after)actionRow(t("Finishing the current request before stopping…"),null,null,"loader-circle",true);
     else if(s.paused)actionRow(t("Task paused."),t("Resume"),()=>post("resume"),"pause");
     else if(s.phase==="approve")actionRow(t("Codex needs permission to edit this project."),t("Review edit"),review,"shield-check");
+    else if(s.phase==="visual"){
+      const {path,job,phase,tag,visualBatch:batch}=s;
+      actionRow(t("This saved report is still local. Submit the text to Gemini without images."),
+        t("Submit report"),()=>post("confirmVisual",{path,job,phase,tag,batch,positions:[],images:[]}),"list-checks");
+    }
+    else if(s.phase==="sending"&&s.sendingPictures)
+      actionRow(t("Attaching images in Gemini. Leave the file picker open while GCX checks them."),null,null,"loader-circle",true);
     else if(waiting)actionRow(waiting,null,null,"clock");
     else if(connecting())actionRow(s.phase==="waiting"?t("Reconnecting to read the original reply. GCX won’t resend your request."):
       t("Connecting to Gemini. Your task will start automatically."),null,null,"loader-circle",true);
+    else if(s.watchReason)actionRow(t("GCX checks every 5 seconds while idle. It won’t send or clear your draft."),
+      t("Reconnect"),()=>post("reconnect"),"link-2");
     else if(!s.linked&&s.savedChat&&!busy)actionRow(s.phase==="queued"?t("Your task is queued locally."):
       t("Your task is saved."),t("Reconnect"),()=>post("reconnect"),"link-2");
     else if(!s.linked)actionRow(s.phase==="queued"?t("Queued locally. Connect Gemini to start."):t("Reconnect Gemini to continue."),busy?t("Connecting…"):t("Connect Gemini"),services,"link-2");
+    else if(s.phase==="waiting" && s.confirming && !s.rechecking)
+      actionRow(t("Checking delivery. If it stalls, bring Gemini forward. No need to send again."),null,null,"loader-circle",true);
     else {
       actionRow(phaseLabel()+(s.step?t(" · Step {step}",{step:s.step}):""),null,null,"loader-circle",true);
     }
@@ -1635,11 +1718,11 @@ function render(){
   refreshServices();
   const notice=$("notice"); notice.hidden=chatMode||!s.error||!!s.recovering;
   if(!notice.hidden) {
-    notice.replaceChildren(icon("circle-alert"),el("span","",statusText(s.error)));
+    notice.replaceChildren(icon("circle-alert"),el("span","",connectionIssue()));
     if(!s.linked&&!s.busy&&s.savedChat&&!(live&&(s.canRecheck||s.active)))notice.append(btn(t("Reconnect"),"secondary",()=>post("reconnect")));
     if(!s.linked)notice.append(smallIcon("x",t("Dismiss"),()=>post("clearError")));
   }
-  drawProjects();drawFeed(group);updateComposer();
+  drawProjects();chatRail.draw();drawFeed(group);updateComposer();
 }
 function update(data) {
   const firstView=!s;
@@ -1660,6 +1743,8 @@ function update(data) {
     if(modal.open&&modal.querySelector(".permission-list"))closeModal(false);
   }
   if(projectChanged) {
+    if(projectMenu.matches(":popover-open"))projectMenu.hidePopover();
+    if($("chatDetails").matches(":popover-open"))$("chatDetails").hidePopover();
     if(composerProject.matches(":popover-open"))composerProject.hidePopover();
     if(modal.open)closeModal(false);
     saving=false;lastFeed="";lastProjects="";
@@ -1667,13 +1752,15 @@ function update(data) {
     updateExpandLabel();
   }
   s=data;
+  chatRail.sync(data.chatIndex);
   for(const p of s.projects){
     p.folderName=p.name;
     p.name=projectAlias(p);
   }
   s.name=s.projects.find(p=>p.current)?.name||s.name;
-  const navigation=switched&&nextProject?.target===s.path?nextProject:null;
-  if(projectChanged)nextProject=null;
+  const navigation=nextProject?.target===s.path&&(switched||
+    nextProject.job&&data.events.some(e=>e.job===nextProject.job))?nextProject:null;
+  if(projectChanged||navigation)nextProject=null;
   if((newTaskArrived&&data.job)||projectChanged){
     const job=s.active||s.canRecheck||s.canSubmitReport||((!projectChanged||switched)&&s.job)?s.job:"";
     if(chatMode)workSelection=job;
@@ -1681,17 +1768,23 @@ function update(data) {
   }
   buildGroups();
   if(selected&&!groups.some(g=>g.job===selected))selected=!chatMode&&s.active?s.job:"";
-  if(projectChanged){
+  if(projectChanged||navigation?.job){
     const target=navigation?.job||(firstView&&data.initialTask);
     if(target)changeView(isChat(target),groups.some(g=>g.job===target)?target:"",true);
     else if(data.inputMode==="chat")changeView(true,lastChat(),true);
   }
   render();
+  if(data.storageNotice){
+    if(data.storageNotice.startsWith("error:"))warn(statusText(data.storageNotice.slice(6)));
+    else toast(t(data.storageNotice));
+  }
   if(navigation?.forTask)return useCurrentProject(true);
   if(projectChanged && !entry.disabled)entry.focus();
   if(switched&&entry.value)toast(t("Unsent draft restored"));
+  onboarding.sync();
 }
 function receive({data}) {
+  if(collaboration.receive(data))return;
   switch(data.type){
     case "state": update(data);break;
     case "taskImages": replies.showImages(data);break;
@@ -1700,6 +1793,14 @@ function receive({data}) {
     case "imageSaveResult": replies.saveResult(data.status);break;
     case "error":nextProject=null;warn(statusText(data.message));break;
     case "toast":toast(statusText(data.message));break;
+    case "historyCleared":
+      expandedProjects.delete(data.path);
+      chatViews.delete(data.path);
+      for(const key of savedChatDrafts(data.path))chatDrafts.delete(key);
+      localStorage.removeItem(projectPref(data.path,"seen"));
+      if(data.path===s.path)workSelection="";
+      toast(t("Project chat history cleared."));
+      break;
     case "picked":requestProject(data.target,browseForTask);break;
     case "confirm":confirmLink(data);break;
     case "localReport":
@@ -1722,6 +1823,7 @@ function receive({data}) {
         if(entry.value===data.text)entry.value="";
         saving=false;
         selected=data.thread;
+        chatRail.submitted();
         setExpanded(false);
         if(!modal.open)entry.focus({preventScroll:true});
       }
@@ -1733,7 +1835,21 @@ function receive({data}) {
       setExpanded(false);
       if(!modal.open&&!entry.disabled)entry.focus({preventScroll:true});
       break;
+    case "instructionWithdrawn":
+      if(data.path!==s.path||data.job!==s.job)break;
+      if(canSteer()&&!saving&&!modal.open&&!entry.value.trim()){
+        entry.value=data.text;
+        draftJob=data.job;
+        updateComposer();
+        entry.focus({preventScroll:true});
+        toast(t("Instruction withdrawn and restored to the input box."));
+      }else toast(t("Instruction withdrawn."));
+      break;
     case "submitted":
+      if(data.taskSubmitted) {
+        collaboration.clear(data.path);
+        if(data.path!==s.path)break;
+      }
       if(entry.value===data.text)entry.value="";
       // Keep the old selection until the matching state arrives. Selecting
       // a not-yet-rendered job temporarily disables the focused textarea.
@@ -1743,6 +1859,8 @@ function receive({data}) {
       break;
     case "closeRequest":requestExit();break;
     case "startup":syncStartup(data);break;
+    case "storageInfo":showStorage(data);break;
+    case "storageConfirm":confirmStorage(data);break;
   }
 }
 function setExpanded(on) {
@@ -1759,7 +1877,7 @@ function updateExpandLabel() {
 const actions={
   sidebar:toggleSidebar,new:newTask,search:searchTasks,browse:()=>browseFolder(),
   services,settings,help,permissions,strategies,parallel,
-  live:()=>selectTask(s.job),pause:()=>post(s.paused?"resume":"pause"),cancel:askCancel,
+  live:()=>selectTask(s.job),cancel:askCancel,
   dismiss:()=>closeModal(),import:()=>post("import"),send:()=>send(),
   stopWork:askCancel,steerTask:()=>send("steer"),queueTask:()=>send("queue"),
   stopChat:b=>{
@@ -1796,10 +1914,12 @@ document.addEventListener("keydown",e=>{
 });
 window.addEventListener("resize",()=>fitRail());
 fitRail();
+collaboration.init();
 applyTemplate();
 if(bridge){
   bridge.addEventListener("message",receive);
-  post("ready",{parallelLimit:prefs.limit,autoConnect:prefs.autoConnect,autoUsage:prefs.autoUsage,...windowStyle()});
+  post("ready",{parallelLimit:prefs.limit,autoConnect:prefs.autoConnect,autoUsage:prefs.autoUsage,
+    checkSetup:!localStorage.getItem("gcxSetupV1"),...windowStyle()});
 }else{
   $("notice").hidden=false;
   $("notice").textContent=t("Open GCX.exe to use the desktop console.");

@@ -16,10 +16,11 @@ import secrets
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from .chat_images import SUGGESTIONS, awaiting_image_card, collect_images
+from .storage import location
 
 ROOT = Path(__file__).resolve().parents[1]
 DISPATCH = ROOT/"gcx_dispatch.py"
-DATA = Path(os.environ.get("GCX_HOME") or Path(os.getenv("LOCALAPPDATA", Path.home())) / "GCX")
+DATA = location()
 CX = Path.home() / ".agents/skills/cx/scripts/bridge.py"
 DELEGATE = Path.home() / ".agents/skills/oil-delegate/scripts/delegate.py"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -52,7 +53,8 @@ def build(*, directory=None):
     background = ROOT / "desktop/BackgroundWindow.cs"
     draft = ROOT / "desktop/ChatDraft.cs"
     usage = ROOT / "desktop/GeminiUsage.cs"
-    digest = hashlib.sha256(b"".join(p.read_bytes() for p in (src,importer,background,draft,usage))).hexdigest()[:16]
+    upload = ROOT / "desktop/Upload.cs"
+    digest = hashlib.sha256(b"".join(p.read_bytes() for p in (src,importer,background,draft,usage,upload))).hexdigest()[:16]
     dest = (directory or ROOT / ".build") / ("GeminiWindow-" + digest + ".exe")
     if dest.is_file():
         return dest
@@ -68,7 +70,7 @@ def build(*, directory=None):
         for args in ([*compiler,"/out:import.exe",importer], [stage/"import.exe"],
                      [*compiler, f"/out:{tmp}", "/link:GCX.Automation.dll", "/r:System.Web.Extensions.dll",
                       "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.Security.dll",
-                      *(f"/r:{fw}/WPF/{f}.dll" for f in files), src,background,draft,usage]):
+                      *(f"/r:{fw}/WPF/{f}.dll" for f in files), src,background,draft,usage,upload]):
             cp = subprocess.run(args, cwd=stage, capture_output=True, timeout=40, creationflags=NO_WINDOW)
             if cp.returncode:
                 raise RuntimeError("编译桌面适配器失败 " + (cp.stdout+cp.stderr).decode(errors="replace")[:800])
@@ -100,6 +102,7 @@ MODE_ERRORS = ("Gemini Task mode is unavailable.", "The selected Gemini model is
 
 
 TASK_DRAFT = "Gemini has an unsent draft. Save or clear the draft before reconnecting."
+TASK_ATTACHMENTS = "Gemini has unsent attachments. Check the original conversation and remove any unwanted attachments before reconnecting."
 
 
 class GeminiBusy(RuntimeError):
@@ -127,6 +130,15 @@ def task_chat_url(target):
     return bool(re.fullmatch(r"https://gemini\.google\.com/(?:u/\d+/)?app/[a-zA-Z0-9_-]+",target))
 
 
+def idle_home(view, target):
+    """Only the empty editor of the saved account, away from the user's focus."""
+    return (task_chat_url(target) and view.get("chat")==target.rsplit("/",1)[0]
+            and view.get("foreground") is False and view.get("blank") is True
+            and view.get("editorEnabled") is True and view.get("draft") is False
+            and view.get("busy") is False and not any(view.get(key) for key in
+                ("last","hasQuery","hasAnswer","hasStop","hasAttachments","temporary","cloaked","pendingHint")))
+
+
 class DeliveryPending(RuntimeError):
     """A click may have reached Gemini. Only look for the original echo."""
 
@@ -151,13 +163,24 @@ def partial_reply(view, asked):
     raw = view.get("response","").strip()
     if raw.startswith("`"*3):
         raw = raw.removesuffix("`"*3).rstrip()
-    if not tag or raw.endswith("}") or len(raw)>12000:
+    if not tag or len(raw)>12000:
         return False
     # A frozen prefix can stop before the tag. Never repaint a different tag.
     raw = re.sub(r"^(?:\x60{3}\s*)?(?:json\s*)?", "", raw, count=1)
     prefix = '{"gcx":"' + tag + '"'
     compact = re.sub(r"\s+", "", raw)
-    return bool(compact and (prefix.startswith(compact) or compact.startswith(prefix)))
+    if not compact or not (prefix.startswith(compact) or compact.startswith(prefix)):
+        return False
+    # During repaint the accessibility tree may already expose the final
+    # brace while an earlier list or string is still missing. Only wait for
+    # our own reply. This never supplies missing content to the parser.
+    if raw.endswith("}"):
+        try:
+            json.loads(raw, strict=False)
+        except ValueError:
+            return True
+        return False
+    return True
 
 
 def probe_matches(screen, msg, expected=None):
@@ -293,11 +316,13 @@ class Desktop:
     _reuse_reads = False
 
     _known_chat_turn = None
+    _allow_upload = None
 
-    def __init__(self, *, reuse_reads=False, known_chat_turn=None):
+    def __init__(self, *, reuse_reads=False, known_chat_turn=None, allow_upload=None):
         self.binary = build()
         self._reuse_reads = reuse_reads
         self._known_chat_turn = known_chat_turn
+        self._allow_upload = allow_upload
 
     def _close_reader(self):
         if self._reader is not None:
@@ -351,7 +376,7 @@ class Desktop:
         except (OSError, ValueError):
             self.close()
 
-    def _start_turn(self, body):
+    def _start_turn(self, body, timeout=25, *, upload=False):
         """Keep the native window guard alive only if a renderer needs it."""
         self._release_turn()
         proc = self._paint = subprocess.Popen(
@@ -369,10 +394,14 @@ class Desktop:
         keep = False
         try:
             threading.Thread(target=receive, daemon=True).start()
+            if upload and self._allow_upload:
+                # The foreground app is the WebView host, not this controller.
+                # Only the new, still waiting adapter may open a file picker.
+                self._allow_upload(proc.pid)
             proc.stdin.write(body+"\n")
             proc.stdin.flush()
             try:
-                data = json.loads(result.get(timeout=25).lstrip("\ufeff"))
+                data = json.loads(result.get(timeout=timeout).lstrip("\ufeff"))
             except (queue.Empty, ValueError):
                 raise RuntimeError(UNCONFIRMED) from None
             if not isinstance(data, dict):
@@ -399,7 +428,9 @@ class Desktop:
 
     def call(self, op, **payload):
         body = json.dumps(dict(op=op, **payload), ensure_ascii=False)
-        if op in {"send", "wake_reply", "refresh_saved", "restore_chat", "new_chat", "resume_usage"}:
+        if op=="send" and payload.get("pictures"):
+            return self._start_turn(body,timeout=65,upload=True)
+        if op in {"send", "wake_echo", "wake_reply", "refresh_saved", "restore_chat", "new_chat", "resume_usage"}:
             return self._start_turn(body)
         try:
             chat = payload.get("chat","")
@@ -525,8 +556,17 @@ class Desktop:
             self._release_turn()
         return view
 
-    def send(self, chat, after, text, *, model=None, plain=False, preserve_draft=False):
+    def matches_task_draft(self, chat, after, text):
+        if not task_chat_url(chat) or not after or not re.match(r"^\[GCX/[0-9a-f]{16}\] ",text):
+            return False
+        return self.call("check_task_draft",chat=chat,after=after,body=text).get("matches") is True
+
+    def send(self, chat, after, text, *, model=None, plain=False, preserve_draft=False, pictures=None,
+             reuse_report=False):
         try:
+            if reuse_report and (plain or preserve_draft or pictures is not None or not after or
+                                 not task_chat_url(chat) or not re.match(r"^\[GCX/[0-9a-f]{16}\] ",text)):
+                raise NotSubmitted(CHAT_CHANGED)
             if plain:
                 mode = {"plain":True}
                 if preserve_draft:
@@ -537,10 +577,26 @@ class Desktop:
                     mode["model"]=model
             else:
                 mode = {"model":check_model(DEFAULT_MODEL if model is None else model)}
+                if reuse_report:
+                    mode["reuseReport"] = True
             try:
-                sent = self.call("send", chat=chat, after=after, body=text, **mode)
+                if pictures is not None:
+                    if (plain or not (task_chat_url(chat) if after else self.blank(chat)) or not 1<=len(pictures)<=4 or
+                            not re.match(r"^\[GCX/[a-f0-9]{16}\] ",text)):
+                        raise NotSubmitted(CHAT_CHANGED)
+                    with tempfile.TemporaryDirectory(prefix="gcx-images-",ignore_cleanup_errors=True) as folder:
+                        paths = []
+                        prefix = secrets.token_hex(6)
+                        for index, data in enumerate(pictures):
+                            path = Path(folder) / f"g{prefix}{index+1}.jpg"
+                            path.write_bytes(data)
+                            paths.append(str(path))
+                        sent = self.call("send", chat=chat, after=after, body=text, pictures=paths,
+                                         digests=[hashlib.sha256(b).hexdigest() for b in pictures], **mode)
+                else:
+                    sent = self.call("send", chat=chat, after=after, body=text, **mode)
             except EditorNotReady:
-                if (plain or not after or not task_chat_url(chat) or
+                if (reuse_report or pictures is not None or plain or not after or not task_chat_url(chat) or
                         not re.match(r"^\[GCX/[a-f0-9]{16}\]\s+\S",text)):
                     raise
                 # UIA may replace the editor as the model picker closes. The
@@ -560,7 +616,7 @@ class Desktop:
                 self._background = BackgroundTurn(chat, after, text, plain=plain)
             # New-chat probes have a separate nonce check and a changing chat URL.
             if not plain and sent.get("verify") and after and text.startswith("[GCX/"):
-                self._confirm_turn(chat, after, text)
+                self._confirm_turn(chat, after, text, sent.get("echoQuery"))
         except DeliveryPending:
             # The router keeps polling this same conversation. Keep the
             # renderer guard until a stable reply, cancellation or timeout.
@@ -569,11 +625,12 @@ class Desktop:
             self.close()
             raise
 
-    def _confirm_turn(self, chat, after, text):
+    def _confirm_turn(self, chat, after, text, previous_query=None):
         """After one click, read only. An unavailable button is not proof of failure."""
         # Faster reads shouldn't shorten the time available for a delayed
         # renderer to echo our question. Only a slow echo needs the last scan.
         deadline = time.monotonic() + 3.35
+        view = None
         for pause in (0.15, 0.35, 0.65, 1.0, None):
             if pause is None:
                 pause = deadline - time.monotonic()
@@ -583,12 +640,25 @@ class Desktop:
             try:
                 view = self.call("read", chat=chat)
             except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                view = None
                 continue
             if view["chat"] != chat:
                 raise RuntimeError(UNCONFIRMED)
             if view["last"] != after and view["question"].split() == text.split():
                 return
             self._refresh_frame()
+        # A successful Invoke is irreversible. If the exact pre-click frame
+        # is still on screen, ask only for a repaint. Leave confirmation to
+        # the normal echo verifier even when the repaint fails.
+        if (self._paint is None and previous_query and view and view.get("queryId")==previous_query
+                and view["last"]==after and view.get("taskMode") is True and not view.get("busy")
+                and not view.get("temporary") and task_chat_url(chat)):
+            try:
+                wake=self.call("wake_echo",chat=chat,after=after,queryId=previous_query,body=text)
+                if wake.get("restored") and wake.get("background"):
+                    self._background = BackgroundTurn(chat,after,text)
+            except (RuntimeError,OSError,subprocess.TimeoutExpired):
+                pass
         raise DeliveryPending(UNCONFIRMED)
 
     @staticmethod
@@ -599,6 +669,8 @@ class Desktop:
     def _ready(view):
         if view.get("temporary"):
             raise RuntimeError("请关闭临时聊天模式并新建任务。")
+        if view.get("hasAttachments"):
+            raise RuntimeError(TASK_ATTACHMENTS)
         if view["draft"]:
             raise RuntimeError(TASK_DRAFT)
         if view["busy"]:
@@ -790,7 +862,7 @@ class Desktop:
             raise RuntimeError(TASK_DRAFT)
         raise RuntimeError(SAVED_CHAT_MISSING)
 
-    def _navigate_sidebar(self, view, stopped, visit, *, target=None, work=False):
+    def _navigate_sidebar(self, view, stopped, visit, *, target=None, work=False, idle_only=False):
         """Wait for a unique link. Only 'loading' proves no click occurred."""
         origin, previous = view["chat"], view["last"]
         if target:
@@ -804,6 +876,8 @@ class Desktop:
             request["target"]=target
             if work:
                 request["work"]=True
+            if idle_only:
+                request["idleHome"]=True
         deadline = time.monotonic()+SIDEBAR_TIMEOUT
         delay = .45
         while not stopped.is_set() and time.monotonic()<deadline:
@@ -839,6 +913,8 @@ class Desktop:
                             return None
                     if target and current["chat"]==target:
                         return current
+                    if idle_only and not idle_home(current,target):
+                        raise RuntimeError(missing)
                     if work and current["chat"]==origin and not current.get("temporary"):
                         if current["last"] and current["last"]!=previous:
                             raise RuntimeError(missing)
@@ -858,7 +934,41 @@ class Desktop:
             return None
         raise RuntimeError(missing)
 
-    def reconnect(self, target, stopped, *, asked="", visit=None, work=True):
+    def restore_idle(self, target, source):
+        """One guarded navigation. The observer still has to verify the exact Work turn."""
+        if not task_chat_url(target) or source not in ("home","usage"):
+            return None
+        try:
+            if source=="usage":
+                opened = self.call("resume_usage",target=target,work=True)
+            else:
+                opened = self.call("restore_chat",chat=target.rsplit("/",1)[0],after="",
+                                   target=target,work=True,idleHome=True)
+            if not opened.get("opened"):
+                return None
+            # Keep a minimized renderer painting until the target frame is
+            # readable. A delayed response must never result in a second click.
+            deadline = time.monotonic()+5
+            while time.monotonic()<deadline:
+                time.sleep(.3)
+                self._refresh_frame()
+                try:
+                    view = self._inspect_loading_window()
+                except RuntimeError as exc:
+                    if str(exc)==USAGE_OPEN:
+                        continue
+                    raise
+                if not view:
+                    continue
+                if view["chat"]==target:
+                    if view.get("last") or view.get("busy") or view.get("hasAttachments"):
+                        return view
+                elif not idle_home(view,target):
+                    return None
+        finally:
+            self.close()
+
+    def reconnect(self, target, stopped, *, asked="", visit=None, work=True, report_draft=None, idle_only=False):
         """Restore a saved conversation. This path never creates a chat or sends a probe."""
         if not task_chat_url(target):
             raise RuntimeError(SAVED_CHAT_MISSING)
@@ -867,6 +977,8 @@ class Desktop:
         view = self._open_window(stopped,target,work=work and visit is None)
         if view is None:
             return None
+        if idle_only and view["chat"]!=target and not idle_home(view,target):
+            raise RuntimeError(SAVED_CHAT_MISSING)
         if (view.get("blank") or view.get("pendingHint")) and view["draft"] and view["chat"] in (target,target.rsplit("/",1)[0]):
             view = self._settle_restore(view, target, stopped)
             if view is None:
@@ -877,7 +989,7 @@ class Desktop:
             if view is None:
                 return None
         if view["chat"] != target:
-            view = self._navigate_sidebar(view,stopped,visit,target=target,work=work)
+            view = self._navigate_sidebar(view,stopped,visit,target=target,work=work,idle_only=idle_only)
             if view is None:
                 return None
         partial=view.get("hasQuery") is False and view.get("taskMode") is False and bool(view["last"])
@@ -907,6 +1019,14 @@ class Desktop:
             view = self._wait_for_window(stopped,target=target,allow_busy=visit is None)
             if view is None:
                 return None
+        # A verified receipt can remain in the editor across a failed
+        # background refresh. Reconnect only observes it. The router checks
+        # the original instruction and the native sender checks again.
+        if (work and report_draft and view["draft"] and view["chat"]==target
+                and not view["busy"] and not view.get("temporary") and view.get("taskMode") is True
+                and view["last"]==report_draft[0] and not stopped.is_set()
+                and self.matches_task_draft(target,*report_draft)):
+            return None if stopped.is_set() else view
         self._ready(view)
         if stopped.is_set():
             return None

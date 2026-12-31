@@ -1,0 +1,29 @@
+# release/publish.py hashes the exact bytes of the desktop build inputs.
+# Keep checkouts independent of the user's core.autocrlf setting.
+/*.py                      text eol=lf
+/console.pyw               text eol=lf
+/components/bridge.py      text eol=lf
+/gcx/*.py                  text eol=lf
+/desktop/*.cs              text eol=lf
+/desktop/webview2/*.txt    text eol=lf
+/desktop/webview2/*.dll    binary
+/release/*.py              text eol=lf
+/release/*.cs              text eol=lf
+/release/VERSION           text eol=lf
+/ui/*.js                   text eol=lf
+/ui/*.html                 text eol=lf
+/ui/*.css                  text eol=lf
+/ui/*.svg                  text eol=lf
+/ui/*.txt                  text eol=lf
+/ui/*.ico                  binary
+
+# These 1.0.33 inputs already contain CRLF. Store them verbatim so that
+# raw files, source archives and working copies reproduce the same hash.
+/components/delegate.py            -text !eol whitespace=cr-at-eol
+/components/oil-delegate.LICENSE   -text !eol whitespace=cr-at-eol
+/gcx/outputs.py                    -text !eol whitespace=cr-at-eol
+/gcx/router.py                     -text !eol whitespace=cr-at-eol
+/skills/gcx/SKILL.md               -text !eol whitespace=cr-at-eol
+/skills/gcx/agents/openai.yaml     -text !eol whitespace=cr-at-eol
+/ui/icons.js                       -text !eol whitespace=cr-at-eol
+/ui/replies.js                     -text !eol whitespace=cr-at-eol

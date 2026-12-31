@@ -14,11 +14,20 @@ from functools import partial
 from .adapters import DATA, NO_WINDOW, build, run_json
 from .instance import FileLock
 
+# A private native package is used on PCs without Windows Package Manager.
+CODEX_TOOLS = Path(os.environ.get("LOCALAPPDATA", Path.home()/"AppData/Local"))/"Programs/GCX Tools/Codex"
+
 
 def codex_executable():
     # A GUI launched by Explorer may not inherit the desktop app's PATH.
     # Use a native binary, never a shell wrapper or a project-local command.
     folders = [Path(p.strip('"')) for p in os.get_exec_path() if Path(p.strip('"')).is_absolute()]
+    # App installers update Explorer's environment, not this running process.
+    for key, suffix in (("LOCALAPPDATA","Microsoft/WinGet/Links"), ("APPDATA","npm"),
+                        ("USERPROFILE",".local/bin")):
+        root = Path(os.environ.get(key, ""))
+        if root.is_absolute():
+            folders.append(root/suffix)
     for folder in folders:
         exe = folder / "codex.exe"
         if exe.is_file():
@@ -30,7 +39,8 @@ def codex_executable():
                 for exe in root.glob(layout+"/*-pc-windows-msvc/*/codex.exe"):
                     if exe.is_file():
                         return exe
-    return None
+    private = CODEX_TOOLS/"bin/codex.exe"
+    return private if private.is_file() else None
 
 
 def _codex_request(proc):
@@ -177,6 +187,8 @@ def read_gemini(*, sync=False):
         surface = run_json([build()], json.dumps(body), timeout=24 if sync else 6)
     finally:
         lease.close()
+    if surface.get("status")=="closed" and surface.get("reason") in ("settings-menu","return-link"):
+        return dict(status="closed",reason=surface["reason"])
     if surface.get("status") in ("offline","closed","busy","deferred","foreground",
                                  "generating","draft","temporary","restore"):
         return dict(status=surface["status"])
@@ -235,7 +247,9 @@ class UsageMonitor:
         with self._lock:
             previous = self._readings[name]
             if fresh["status"] != "ok" and previous.get("windows"):
-                fresh = dict(previous, status=fresh["status"], loading=False)
+                cached = dict(previous,loading=False)
+                cached.pop("reason",None)
+                fresh = {**cached, **fresh}
             self._readings[name] = fresh
 
     def snapshot(self):

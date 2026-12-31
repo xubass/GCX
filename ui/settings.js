@@ -177,9 +177,12 @@ function limitPicker(){
   display();
   return picker;
 }
+function unsentDrafts(){
+  return entry.value.trim()||workText.trim()||chatDrafts.size||taskDrafts.size||replyDrafts.size||collaboration.hasDraft();
+}
 function requestExit() {
   if(modal.open)closeModal();
-  if(entry.value.trim()||workText.trim()||chatDrafts.size||taskDrafts.size||replyDrafts.size||s?.active||s?.backgroundActive){
+  if(unsentDrafts()||s?.active||s?.backgroundActive){
     post("showWindow");
     confirmBox(t("Quit GCX?"),[info(t("GCX will disconnect all projects. Task history is kept, but unsent drafts will be lost."))],
       t("Quit GCX"),()=>post("close"));
@@ -285,11 +288,17 @@ function settingsView() {
   ];
   const application=[
     ["connection",t("Connection"),"link-2",[
+      pair(t("Environment check"),t("Check sign-in and install missing components."),"list-checks",
+        btn(t("Check environment"),"secondary",()=>onboarding.open(false))),
       connection,
       setting(t("Connect to Gemini automatically"),t("Connect at startup and retry after a disconnect. Applies on restart."),"autoConnect","gcxAutoConnect"),
       setting(t("Refresh quota automatically"),t("Read Gemini Desktop limits and Codex CLI."),"autoUsage","gcxAutoUsage")
     ]]
   ];
+  const storage=el("section","storage-controls");
+  storage.id="storageControls";
+  storage.setAttribute("aria-live","polite");
+  application.push(["storage",t("Data & storage"),"files",[storage]]);
   if(s.release){
     application.push(["startup",t("Startup & tray"),"panels-top-left",[
       startupControl("startup",t("Start GCX at sign-in"),t("Run GCX automatically when you sign in to Windows.")),
@@ -326,12 +335,99 @@ function settings(){
   show(t("Settings"),[settingsView()]);
 }
 
+function storageSize(bytes){
+  const units=["B","KB","MB","GB","TB"];
+  let i=0;
+  while(bytes>=1024&&i<units.length-1){bytes/=1024;i++}
+  return bytes.toLocaleString(language,{maximumFractionDigits:1})+" "+units[i];
+}
+function showStorage(data){
+  const panel=$("storageControls");
+  if(!panel||!modal.open)return;
+  const actions=el("div","storage-actions");
+  const open=smallIcon("folder-open",t("Open data folder"),()=>post("storageOpen"));
+  const move=btn(t("Move data"),"secondary",()=>post("browseStorage",{language}));
+  move.id="moveStorage";
+  actions.append(open,move);
+  const folder=pair(t("Data folder"),data.location,null,actions);
+  folder.classList.add("storage-path");
+  const usage=el("div","storage-usage");
+  const bar=el("div","storage-bar"),legend=el("div","storage-legend");
+  bar.setAttribute("aria-hidden","true");
+  const groups=[
+    [t("Chats & memory"),Math.max(0,data.database-data.images),"var(--link)"],
+    [t("Chat images"),data.images,"var(--ok)"],
+    [t("Backups"),data.backups,"var(--warn)"],
+    [t("App data & drafts"),data.profile+data.drafts,"var(--sub)"]
+  ];
+  const total=groups.reduce((n,[,bytes])=>n+bytes,0);
+  usage.append(el("strong","",t("{size} used",{size:storageSize(total)})),bar,legend);
+  for(const [name,bytes,color] of groups){
+    const segment=el("div"), item=el("div"), dot=el("span","dot");
+    segment.style.background=dot.style.background=color;
+    segment.style.width=(100*bytes/Math.max(total,1))+"%";
+    bar.append(segment);
+    item.append(dot,document.createTextNode(name),el("span","storage-size",storageSize(bytes)));
+    legend.append(item);
+  }
+  const controls=el("div","storage-actions");
+  const amount=el("input");
+  amount.id="backupLimit";amount.type="number";amount.min="1";amount.max="100";amount.required=true;
+  amount.value=data.limit;
+  amount.setAttribute("aria-label",t("Backups to keep"));
+  const save=btn(t("Save"),"secondary",()=>{
+    if(!amount.reportValidity())return;
+    const limit=amount.valueAsNumber;
+    if(limit<data.count){
+      show(t("Reduce backup history?"),[
+        info(t("GCX will keep the latest {n} backups and remove {old} older automatic backups. Your current data will be kept.",
+          {n:limit,old:data.count-limit}))],
+        [btn(t("Cancel"),"secondary",()=>closeModal()),btn(t("Save"),"danger",()=>{
+          closeModal(false);openStorageSettings();post("storageLimit",{limit});
+        })],openStorageSettings);
+    }else post("storageLimit",{limit});
+  });
+  amount.oninput=()=>save.disabled=!amount.validity.valid||amount.valueAsNumber===data.limit;
+  amount.oninput();
+  controls.append(amount,save);
+  const backup=btn(t("Back up now"),"secondary",()=>{backup.disabled=true;post("storageBackup")});
+  const clear=btn(t("Clear cache"),"secondary",()=>post("storageCache"));
+  clear.disabled=!data.cache;
+  panel.replaceChildren(folder,usage,
+    pair(t("Backups to keep"),t("Keep the latest 1–100 automatic backups. The default is 5."),null,controls),
+    pair(t("Local backups"),t("{n} saved. GCX backs up before updates and moves.",{n:data.count}),null,backup),
+    pair(t("Browser cache"),t("{size} can be cleared without changing chats or preferences.",{size:storageSize(data.cache)}),null,clear));
+  if(data.custom)panel.append(pair(t("Default folder"),data.default,null,
+    btn(t("Move back"),"secondary",()=>post("storageDefault"))));
+  if(data.saved)toast(t("Saved"));
+}
+function openStorageSettings(){
+  settings();
+  $("settings-tab-storage").click();
+}
+function confirmStorage(data){
+  if(!modal.open||!$("storageControls"))return;
+  if(unsentDrafts())return warn(t("Save or discard unsent drafts before restarting GCX."));
+  const moving=!!data.target;
+  const body=moving?[
+    pair(t("Current folder"),data.source,"folder"),
+    pair(t("New data folder"),data.target,"folder-open"),
+    info(t("GCX will close, back up and verify your data, then reopen. Your original data will be kept for recovery. Project files stay in place."),"small")
+  ]:[info(t("GCX will restart and clear temporary browser files. Your chats, projects and preferences will be kept."))];
+  show(moving?t("Move GCX data?"):t("Clear browser cache?"),body,
+    [btn(t("Cancel"),"secondary",()=>closeModal()),btn(moving?t("Move and restart"):t("Clear and restart"),"primary",()=>{
+      closeModal(false);
+      post("storageCommit",{token:data.token});
+    })],openStorageSettings);
+}
+
 // Also match common terms that are not in the labels, in either UI language.
 const settingsKeywords={
   appearance:"外观 主题 配色 颜色 深色 浅色 暗色 亮色 语言 中文 英文 appearance theme color dark light language",
   tasks:"任务 并行 并发 并行任务 并行数量 同时运行 自定义 自动调节 上限 输出 示例 tasks parallel concurrency concurrent projects cpu memory",
   shortcuts:"快捷键 按键 键盘 回车 shortcuts keyboard hotkeys enter",
-  connection:"连接 服务 配额 额度 用量 gemini codex connection reconnect usage quota",
+  connection:"环境 检查 组件 安装 登录 连接 服务 配额 额度 用量 gemini codex connection reconnect usage quota setup install",
+  storage:"数据 存储 空间 目录 路径 位置 备份 历史 迁移 缓存 移动 data storage space folder backup history move cache",
   startup:"自启 自启动 开机 启动 托盘 后台 关闭 退出 最小化 图标 任务栏 隐藏 主窗口 startup sign-in tray background minimize quit close icon taskbar hide window",
   updates:"版本 更新 升级 备份 回退 回滚 version update rollback"
 };
@@ -394,8 +490,8 @@ function settingsLayout(sections){
     }
     empty.hidden=!!key;
     body.scrollTop=0;
-    // The only native action during navigation is a read of the startup state.
     if(key==="startup")post("startup");
+    if(key==="storage")post("storageInfo");
   }
   function filter(){
     const terms=query.value.trim().toLowerCase().split(/\s+/);

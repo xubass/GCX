@@ -3,7 +3,7 @@ User text, model answers, filenames and existing SQLite records stay untouched.
 """
 import json
 import re
-from . import reports
+from . import knowledge, reports
 from .adapters import CHAT_CHANGED, CHAT_UNREAD
 from .state import unsent_chat
 
@@ -16,6 +16,7 @@ AUTHORS = {
     "Gemini · 只读":("gemini","Gemini","Read-only request"),
     "Gemini · 申请写入":("gemini","Gemini","Edit request"),
     "Gemini · 项目修改":("gemini","Gemini","Project edits"),
+    "Gemini · 方案":("gemini","Gemini","Plan and acceptance criteria"),
     "Gemini · 提问":("gemini","Gemini","Question"),
     "Gemini · 结论":("gemini","Gemini","Summary"),
     "Gemini · 对话":("gemini","Gemini","Summary"),
@@ -24,6 +25,9 @@ AUTHORS = {
 }
 
 MESSAGES = {
+    "已保留原回执，将仅发送文字":"GCX kept the original report. Gemini will review the text only.",
+    "正在请 Gemini 补齐方案和验收条件":"Asking Gemini for the missing plan and acceptance criteria before editing.",
+    "Gemini 未提供方案和验收条件":"Gemini did not provide a plan and acceptance criteria. Edits were blocked.",
     "正在核对原派单并提交本地回执":"Checking the original request and submitting the saved report.",
     "已连接":"Connected", "已同步":"Synced", "已断开":"Disconnected",
     "Gemini 正在回答":"Gemini is responding", "正在核对新消息":"Reading the reply",
@@ -43,6 +47,7 @@ MESSAGES = {
     "已暂停后续步骤":"Paused. Any request already in progress will finish.",
     "已继续":"Resumed.", "等待当前调用返回":"Cancelling after the current request finishes.",
     "已取消":"Cancelled. Existing edits are preserved.",
+    "已撤回补充指令":"Instruction withdrawn.",
     "已批准本轮":"Approved edits for this step only.",
     "无效的任务权限":"Choose a valid task permission.",
     "仅本次任务可修改":"Project edits are allowed for this task only. No further prompts are required.",
@@ -116,8 +121,10 @@ def as_events(rows):
 def as_event(row, previous=""):
     key, at, job, who, message, *model = row
     role, author, kind = AUTHORS.get(who,("user",who,""))
-    approval = message=="已批准本轮工作区写入。" and not job.startswith("chat-")
+    approval = who=="控制台" and message=="已批准本轮工作区写入。" and not job.startswith("chat-")
     body = english(message) if role in ("system","issue") or approval else message
+    if who=="Codex":
+        body = knowledge.public_report(message)
     if approval:
         role, author = "system","GCX"
     event = dict(id=key, at=at, job=job, role=role, author=author, kind=kind, text=body)

@@ -56,6 +56,11 @@ def exercise(browser, locale, palette, width, height):
     assert page.locator("#usagePanel [data-level=empty]").count()==1
     assert page.locator("#usagePanel:popover-open").count()==1
     screenshot("closed")
+    for reason,zh,en in (("settings-menu","设置","settings"),("return-link","侧栏","sidebar")):
+        send(dict(reading(94,62),status="closed",reason=reason),reading(34,65))
+        assert (zh if locale=="zh-CN" else en) in page.locator("#usageDetails").inner_text()
+        assert page.locator("#usageSummary b").first.inner_text()=="62%"
+        assert page.input_value("#entry")=="保留草稿"
     send(dict(status="foreground"),reading(34,65))
     assert ("前台" if locale=="zh-CN" else "background") in page.locator("#usageDetails").inner_text()
     send(dict(status="draft"),reading(34,65))

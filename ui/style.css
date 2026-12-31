@@ -39,27 +39,30 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none!impor
 .locale-choices button[aria-pressed=true]{color:var(--fg);background:var(--active);box-shadow:0 1px 3px #0004}
 :root:lang(zh-CN) h1,:root:lang(zh-CN) h2{letter-spacing:0;font-weight:600}
 :root:lang(zh-CN) .message{line-height:1.8}
-.rail-actions,.rail-base{display:grid;gap:2px}
+.rail-actions,.rail-base{display:grid;gap:2px;flex:none}
 .rail-actions{margin-top:6px}
 .nav,.project,.task{width:100%;height:35px;justify-content:flex-start;color:var(--fg);padding:0 11px;font-size:13.5px;gap:11px}
 .nav svg{color:var(--fg)}
 .nav.active,.task.selected,.nav.active:hover:not(:disabled){background:var(--active);color:var(--fg)}
 kbd{font:12px "Segoe UI",sans-serif;color:var(--muted);white-space:nowrap;word-spacing:1px;margin-left:auto}
-.section-heading{display:flex;align-items:center;margin:20px 1px 3px 3px;color:var(--muted);font-size:13px;font-weight:550}
-#toggleProjects{gap:5px;height:31px;padding:0 8px}
-#toggleProjects svg{width:14px;height:14px}
-#toggleProjects[aria-expanded=false] svg{transform:rotate(-90deg)}
+.section-heading{display:flex;align-items:center;flex:none;margin:16px 1px 3px 3px;color:var(--muted);font-size:13px;font-weight:550}
+.section-heading [aria-expanded]{gap:5px;height:31px;padding:0 8px}
+.section-heading [aria-expanded] svg{width:14px;height:14px}
+.section-heading [aria-expanded=false] svg{transform:rotate(-90deg)}
 .section-heading .icon,.project-actions .icon{width:26px;height:27px;color:var(--sub);border-radius:6px}
 .section-heading .icon svg,.project-actions svg{width:15px;height:15px}
 .section-heading .icon:last-child svg{width:18px;height:18px}
-#projects{flex:1;min-height:0;margin-right:-11px;padding-right:11px;padding-bottom:16px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y}
+#rail>nav{flex:0 1 auto;min-height:36px;margin-right:-11px;padding-right:11px;padding-bottom:4px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y}
+#rail>nav:has(.task-line:nth-child(3)){min-height:clamp(36px,50dvh - 190px,100px)}
+#chats{margin-bottom:10px}
+@media(max-height:560px){.section-heading{margin-top:6px}}
 /* WebView2 can animate an inherited color, but not the native thumb directly. */
 @property --rail-thumb{syntax:"<color>";inherits:true;initial-value:transparent}
-#projects{--rail-thumb:color-mix(in srgb,var(--fg) 15%,var(--side))}
-#rail:hover #projects{--rail-thumb:color-mix(in srgb,var(--fg) 38%,var(--side))}
-#projects::-webkit-scrollbar-thumb{background-color:var(--rail-thumb)}
+#rail>nav{--rail-thumb:color-mix(in srgb,var(--fg) 15%,var(--side))}
+#rail:hover>nav{--rail-thumb:color-mix(in srgb,var(--fg) 38%,var(--side))}
+#rail>nav::-webkit-scrollbar-thumb{background-color:var(--rail-thumb)}
 @media(prefers-reduced-motion:no-preference){
-  #projects{transition:--rail-thumb .16s ease}
+  #rail>nav{transition:--rail-thumb .16s ease}
 }
 .rail-base{margin-top:auto}
 .project-line{display:flex;align-items:center;position:relative;border-radius:9px}
@@ -83,6 +86,9 @@ kbd{font:12px "Segoe UI",sans-serif;color:var(--muted);white-space:nowrap;word-s
 .rail-menu button:not(.icon),.menu-heading,.menu-count{display:flex;align-items:center;gap:9px;width:100%;justify-content:flex-start;padding:7px 9px;text-align:left;min-height:32px}
 .rail-menu button:hover:not(:disabled){background:var(--raised)}
 .rail-menu button:focus-visible{outline-offset:-1px}
+.rail-menu .menu-clear-history:not(:disabled),.menu-clear-history svg{color:var(--danger)}
+.rail-menu .menu-clear-history:is(:hover,:focus-visible):not(:disabled){color:var(--danger);background:var(--danger-bg)}
+.menu-clear-history:disabled svg{color:inherit}
 .menu-heading{padding:3px 4px 2px;gap:3px;font-size:14px}
 .menu-heading strong{font-weight:600}
 .menu-heading .icon,.menu-folder-row .icon{width:26px;height:26px}
@@ -92,11 +98,12 @@ kbd{font:12px "Segoe UI",sans-serif;color:var(--muted);white-space:nowrap;word-s
 .menu-path svg:last-child{margin-left:auto;width:13px;height:13px}
 .menu-path:is(:hover,:focus-visible) svg{color:inherit}
 .menu-path span{overflow-wrap:anywhere;user-select:text}
-#projectOptions{width:min(212px,calc(100vw - 20px))}
+#projectOptions,#chatOptions,#chatDetails{width:min(212px,calc(100vw - 20px))}
 .menu-label{font-size:12px;padding:5px 9px;color:var(--sub)}
-.menu-option svg{margin-left:auto}
-#projectAlias{width:100%;border:1px solid var(--border);background:var(--side);border-radius:9px;padding:9px 11px;user-select:text}
-#projectAlias:focus{border-color:var(--link)}
+.menu-option[aria-pressed] svg{margin-left:auto}
+.earlier-messages{display:flex;margin:0 auto 16px}
+#projectAlias,#chatAlias{width:100%;border:1px solid var(--border);background:var(--side);border-radius:9px;padding:9px 11px;user-select:text}
+#projectAlias:focus,#chatAlias:focus{border-color:var(--link)}
 #projectAlias+.row{margin-bottom:10px}
 #slotCount{margin-left:auto;color:var(--sub);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
 #parallel.in-use #slotCount{color:var(--ok)}
@@ -117,6 +124,14 @@ kbd{font:12px "Segoe UI",sans-serif;color:var(--muted);white-space:nowrap;word-s
 .task-line:is(:hover,:has(:focus-visible)) .task{padding-right:33px}
 .task-line:is(:hover,:has(:focus-visible)) .delete-thread{opacity:1;pointer-events:auto}
 .task-line:hover .delete-thread:disabled{opacity:.45}
+#chats .task-line .task{height:32px;padding-left:34px}
+#chats .chat-more{position:absolute;right:3px;width:26px;height:26px;opacity:0;pointer-events:none;border-radius:6px}
+#chats .task-line:is(:hover,:focus-within) .chat-more{opacity:1;pointer-events:auto}
+#chats .chat-more:hover{background:var(--raised)}
+#chats .chat-badge.pinned{fill:var(--sub)}
+#chats .empty-label{padding-left:11px}
+#chats .dot{margin-left:auto}
+#chatDetails .menu-label{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .delete-thread svg{width:14px;height:14px}
 .delete-thread:is(:hover,:focus-visible):not(:disabled){background:var(--danger-bg);color:var(--danger)}
 .task .truncate,.project .truncate{text-align:left;text-overflow:clip;mask-image:linear-gradient(to right,#000 calc(100% - 11px),transparent);padding-right:11px}
@@ -268,8 +283,8 @@ body.chat-mode #projectChoice{margin-left:0;max-width:45%}
   .tools .tool{padding-inline:5px}
   .mode-switch svg{display:none}
   #codexChoice{max-width:23%}
-  .tools:has(#pause:not([hidden])) .tool{gap:4px}
-  .tools:has(#pause:not([hidden])) #codexChoice{max-width:20%}
+  .tools:has(#cancel:not([hidden])) .tool{gap:4px}
+  .tools:has(#cancel:not([hidden])) #codexChoice{max-width:20%}
   .tools:has(#cancel:not([hidden])) #rights span{display:none}
 }
 @container compose (max-width:700px){
@@ -284,7 +299,7 @@ body.chat-mode #projectChoice{margin-left:0;max-width:45%}
   #rights{grid-area:2/3}
   .send-controls{grid-area:2/4}
   body:not(.chat-mode) .tools:has(#import[hidden]) #projectChoice{margin-left:0;max-width:100%}
-  .tools:has(#pause:not([hidden])) .mode-switch{grid-column-end:5;margin-right:90px}
+  .tools:has(#cancel:not([hidden])) .mode-switch{grid-column-end:5;margin-right:90px}
 }
 @container compose (max-width:485px){
   .tools .tool{padding-inline:4px;gap:4px}
@@ -310,8 +325,6 @@ body.chat-mode .mode-switch{margin-right:0}
 .send-controls .icon{border-radius:50%;background:var(--inset);color:var(--secondary-fg);border:1px solid var(--border)}
 .send-controls .icon:hover:not(:disabled){background:var(--raised);color:var(--fg)}
 .send-controls .icon svg{width:15px;height:15px;stroke-width:2}
-#pause svg{fill:currentColor;stroke-width:1.2}
-#pause[data-resume=true]{color:var(--ok)}
 #cancel svg{width:12px;height:12px;fill:currentColor}
 #send{border-radius:50%;background:var(--accent);color:var(--on-accent);width:33px;height:33px;flex:none;margin-left:2px}
 #send svg{width:19px;height:19px;stroke-width:2.25}
@@ -329,11 +342,9 @@ body.chat-mode .mode-switch{margin-right:0}
 #workSend button{flex:none;min-height:28px;border-radius:14px;padding:3px 10px;white-space:nowrap;gap:7px;color:var(--secondary-fg)}
 #workSend button:not(:disabled):hover{background:var(--raised);color:var(--fg)}
 #queueTask{border:1px solid var(--border)}
-#steerTask{background:var(--panel)}
-#workSend #steerTask:not(:disabled){background:var(--accent);color:var(--on-accent)}
-#workSend #steerTask:hover:not(:disabled){background:var(--accent-hover)}
+#workSend #stopDraft{color:var(--sub)}
+#workSend #stopDraft:hover:not(:disabled){color:var(--fg)}
 #workSend button:disabled{color:var(--sub);opacity:.8}
-#workSend kbd{font:inherit;font-size:11px;color:inherit;opacity:.85}
 @media(max-width:740px){
   #workSend{margin-inline:2px;gap:4px}
   #workSend button{padding-inline:8px}
@@ -374,7 +385,11 @@ body.chat-mode .mode-switch{margin-right:0}
 #feed .user{display:flex;flex-direction:column;align-items:flex-end}
 #feed .user .message{background:var(--bubble);padding:10px 16px;max-width:85%;border-radius:18px;line-height:1.65}
 .message{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.68;font-size:15px;color:var(--fg)}
-#feed .origin{font-size:12px;color:var(--muted);margin-bottom:5px}
+#feed .origin{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-bottom:5px}
+.instruction-pending{display:inline-flex;align-items:center;gap:7px;color:var(--sub)}
+.instruction-pending::before{content:"";width:3px;height:3px;border-radius:50%;background:currentColor}
+.withdraw-instruction{gap:4px;min-height:26px;padding:0 8px;border-radius:13px;background:var(--inset);color:var(--secondary-fg);user-select:none}
+.withdraw-instruction svg{width:13px;height:13px;stroke-width:2}
 #feed .icon{height:26px;width:26px;border-radius:7px;color:var(--muted)}
 #feed .icon:hover{color:var(--fg)}
 #feed .icon svg{width:15px;height:15px}
@@ -698,6 +713,7 @@ dialog::backdrop{background:rgba(0,0,0,.58)}
 h2{font-size:18px;font-weight:580;letter-spacing:-.35px}
 #modalBody{overflow-y:auto;color:var(--secondary-fg);font-size:14px;line-height:1.5;scrollbar-gutter:auto}
 #modalBody p{margin:0 0 13px}
+#modalBody .history-warning{margin-top:12px}
 #modalBody p:last-child{margin:0}
 #modalBody .small{font-size:12.5px;color:var(--sub)}
 #modalBody .caption{display:block;color:var(--sub);font-size:12px;margin-bottom:5px}

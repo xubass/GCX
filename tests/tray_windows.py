@@ -39,7 +39,7 @@ def check(test):
                     "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
                     *[f"/r:{lib}" for lib in host.glob("Microsoft.*.dll")],
                     f"/win32icon:{ROOT/'ui/gcx.ico'}", f"/out:{exe}",
-                    *(ROOT/"desktop"/src for src in ("Tray.cs","TrayMenu.cs","Shell.cs","ImageDownload.cs")),
+                    *(ROOT/"desktop"/src for src in ("Tray.cs","TrayMenu.cs","Shell.cs","ImageDownload.cs","Snapshot.cs")),
                     ROOT/"release/Links.cs",ROOT/"tests/TrayChecks.cs"],check=True,env=env)
     subprocess.run([exe,"exit-early"],env=env,check=True,timeout=45,capture_output=True)
     print("PASS quit before first activation",flush=True)

@@ -125,7 +125,20 @@ const replies = (() => {
   function prompt(ev) {
     const row=el("article","user"), tools=el("div","reply-tools");
     tools.append(timeLabel(ev),copyButton(ev.text));
-    if(ev.kind)row.append(el("div","origin",t(ev.kind)));
+    if(ev.kind){
+      const origin=el("div","origin",t(ev.kind));
+      if(ev.kind==="Task instruction"&&ev.job===s.job&&s.active&&!s.cancel_after&&s.pendingInstructionIds?.includes(ev.id)){
+        const {path,job}=s;
+        const withdraw=btn(t("Withdraw"),"withdraw-instruction",()=>{
+          if(s.path!==path||s.job!==job||!s.pendingInstructionIds?.includes(ev.id))return;
+          withdraw.disabled=true;
+          post("withdrawInstruction",{path,job,id:ev.id});
+        },"rotate-ccw");
+        withdraw.title=t("Withdraw before the next request is sent");
+        origin.append(el("span","instruction-pending",t("Pending send")),withdraw);
+      }
+      row.append(origin);
+    }
     row.append(el("div","message",ev.text),tools);
     return row;
   }
@@ -306,8 +319,10 @@ const replies = (() => {
     meta.append(icon(ev.role==="codex"?"terminal":"sparkles"),el("strong","",ev.author));
     if(ev.kind)meta.append(el("span","kind",t(ev.kind)));
     if(ev.codexModel)meta.append(el("span","step-model",modelDescription(ev.codexModel)));
-    meta.append(timeLabel(ev),copyButton(ev.text,ev.role==="codex"?t("Copy original output"):t("Copy message")));
+    meta.append(timeLabel(ev));
+    if(ev.text)meta.append(copyButton(ev.text,ev.role==="codex"?t("Copy original output"):t("Copy message")));
     row.append(meta);
+    if(!ev.text)return row;
     if(ev.role==="codex"){
       const raw=el("pre","terminal-output");
       for(const [i,line] of ev.text.split(/\r?\n/).entries()){
@@ -403,6 +418,9 @@ const replies = (() => {
         const text=events[i+2]?.role==="gemini"?"Original reply recovered without resending.":next.text;
         steps.push({...next,text,original:eventText(ev)});
         i++;
+      } else if(ev.kind==="Plan and acceptance criteria"){
+        flush();
+        feed.append(collaboration.plan(ev,finished));
       } else if(ev===result){
         // Preserve the actual command output in the disclosure if the answer
         // has been reformatted. Don't repeat a generic report as a step.
@@ -783,6 +801,9 @@ const replies = (() => {
       const dimensions=el("span","image-size");
       caption.append(el("span","truncate",item.name),dimensions,downloadButton(item.name,save));
       card.append(frame,caption);
+      if(chat)card.append(btn(t("Use in project"),"use-asset",()=>{
+        collaboration.useAsset(item,{path,job,request,index});
+      },"folder-plus"));
       gallery.append(card);
       image.onload=()=>{
         if(!gallery.isConnected || data.request!==imageRequest)return;

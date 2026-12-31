@@ -23,8 +23,10 @@ partial class GeminiWindow
     }
     static string DraftPath(string chat)
     {
-        var folder=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(folder,"GCX","drafts",Digest(chat)+".bin");
+        var folder=Environment.GetEnvironmentVariable("GCX_HOME");
+        if (String.IsNullOrEmpty(folder))
+            folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GCX");
+        return Path.Combine(folder,"drafts",Digest(chat)+".bin");
     }
     static string[] SavedDraft(string chat)
     {
@@ -57,18 +59,37 @@ partial class GeminiWindow
             !Regex.IsMatch(text,@"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffc]") &&
             !text.EndsWith("\n",StringComparison.Ordinal) && !text.EndsWith("\r",StringComparison.Ordinal);
     }
-    static bool HasExtras(AutomationElement doc,View v)
+    static AutomationElement Composer(View v)
+    {
+        var walker=client.RawViewWalker;
+        var item=v.editor;
+        for (int i=0;i<12;i++)
+        {
+            item=walker.GetParentElement(item);
+            if (item==null || item.CurrentControlType==ControlType.Document.Id) break;
+            if ((item.CurrentClassName??"").Split(' ').Contains("text-input-field"))
+                return item;
+        }
+        return null;
+    }
+    static bool HasInlineExtras(View v)
     {
         var extra=client.CreateOrCondition(Is(ControlType.Image),
             client.CreateOrCondition(Is(ControlType.Button),Is(ControlType.Hyperlink)));
-        if (Under(v.editor,extra).Any()) return true;
+        return Under(v.editor,extra).Any();
+    }
+    static bool HasExtras(AutomationElement doc,View v)
+    {
+        if (HasInlineExtras(v)) return true;
         // Upload chips and file removal buttons can sit outside the editor.
         var controls=client.CreateOrCondition(Is(ControlType.Group),Is(ControlType.Button));
-        foreach (var item in Under(doc,controls,AutomationElementIdentifiers.NameProperty,
+        var composer=Composer(v);
+        if (composer!=null && (composer.CurrentClassName??"").Split(' ').Contains("with-file-preview")) return true;
+        foreach (var item in Under(composer??doc,controls,AutomationElementIdentifiers.NameProperty,
                                      AutomationElementIdentifiers.ClassNameProperty))
         {
             if (Regex.IsMatch(item.CachedClassName??"",
-                @"\b(attachment-chip|file-chip|upload-chip|upload-preview|file-preview-chip|attached-file|remove-attachment|mention-chip)\b"))
+                @"\b(attachment-chip|file-chip|upload-chip|upload-preview|file-preview-chip|file-preview-container|gem-attachment-tile|attached-file|remove-attachment|mention-chip)\b"))
                 return true;
             var label=item.CachedName??"";
             if (label.Length<240 && Regex.IsMatch(label,

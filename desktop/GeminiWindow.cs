@@ -122,6 +122,26 @@ partial class GeminiWindow
         if (windows.Count > 1) throw new Exception("请只打开一个 Gemini 主窗口，再试一次。");
         return windows;
     }
+    // A passive check for setup. Never launch, navigate, read conversation
+    // content or return account URLs. An editor is not a verified binding.
+    static object SetupStatus()
+    {
+        var windows = Windows();
+        if (windows.Count == 0) return new { state = "closed" };
+        var win = client.ElementFromHandle(windows.Single());
+        var docs = Under(win, Is(ControlType.Document)).ToArray();
+        if (docs.Any(d => ValueOf(d).StartsWith("https://accounts.google.com/", StringComparison.OrdinalIgnoreCase)))
+            return new { state = "login" };
+        var chats = docs.Where(d => Chat(d) != "").ToArray();
+        if (chats.Length != 1) return new { state = "unknown" };
+        var controls = client.CreateOrCondition(Is(ControlType.Button), Is(ControlType.Hyperlink));
+        foreach (var item in Under(chats[0], controls, AutomationElementIdentifiers.NameProperty))
+            if (Regex.IsMatch((item.CachedName ?? "").Trim(), @"^(Sign in|Log in|登录|登入)$", RegexOptions.IgnoreCase))
+                return new { state = "login" };
+        bool editor = Under(chats[0], Is(ControlType.Edit), AutomationElementIdentifiers.NameProperty)
+            .Count(item => Prompts.Any(prompt => (item.CachedName ?? "").IndexOf(prompt, StringComparison.OrdinalIgnoreCase) >= 0)) == 1;
+        return new { state = editor ? "available" : "unknown" };
+    }
     static object OpenDesktop()
     {
         var windows = Windows();
@@ -169,6 +189,12 @@ partial class GeminiWindow
             return new { restored=true };
         }
     }
+    // After a native file dialog closes Chromium can momentarily expose
+    // neither the chat document nor its editor.
+    sealed class MissingView : Exception
+    {
+        public MissingView(string message) : base(message) {}
+    }
     static AutomationElement Document(bool inspect=false)
     {
         var docs = new List<AutomationElement>();
@@ -186,7 +212,11 @@ partial class GeminiWindow
         if (docs.Count==0 && usage)
             throw new Exception("Gemini is showing usage limits. Switch back to the conversation and try again.");
         if (docs.Count != 1)
-            throw new Exception("请只打开一个 Gemini 主窗口并进入任务页。发现可用对话数 " + docs.Count);
+        {
+            string detail="请只打开一个 Gemini 主窗口并进入任务页。发现可用对话数 " + docs.Count;
+            if (docs.Count==0) throw new MissingView(detail);
+            throw new Exception(detail);
+        }
         return docs[0];
     }
     static string Home(string chat)
@@ -350,11 +380,15 @@ partial class GeminiWindow
         public string previousId {get;set;}
         public string queryId {get;set;}
         public int imageIndex {get;set;}
+        public string[] pictures {get;set;}
+        public string[] digests {get;set;}
         public string body {get;set;}
         public string model {get;set;}
         public bool plain {get;set;}
         public bool work {get;set;}
+        public bool idleHome {get;set;}
         public bool preserveDraft {get;set;}
+        public bool reuseReport {get;set;}
     }
     // Report only explicit progress labels. Never interpret the prompt,
     // answer text, suggestions or expandable reasoning content as tool use.
@@ -478,7 +512,7 @@ partial class GeminiWindow
                     send = item;
                 }
             }
-            if (editor == null) throw new Exception("未识别到 Gemini 输入框，请切回聊天页面。");
+            if (editor == null) throw new MissingView("未识别到 Gemini 输入框，请切回聊天页面。");
             editorText = EditorText(editor);
             if (chat==Home(chat)) taskMode=TaskSelected(d);
             draft = EditorHasDraft(editorText,send!=null,taskMode,editor.CachedClassName,
@@ -526,6 +560,13 @@ partial class GeminiWindow
     static bool CheckWorkSource(Input op, AutomationElement doc, View v)
     {
         if (Temporary(doc)) throw new Exception("请关闭临时聊天模式并新建任务。");
+        if (op.idleHome)
+        {
+            var hwnd=Windows().Single();
+            if (GetForegroundWindow()==hwnd || Cloaked(hwnd) || op.chat!=Home(op.target) ||
+                op.after!="" || v.last!="" || v.query!=null || v.answer!=null || v.stopCount!=0 ||
+                v.editor.CurrentIsEnabled==0 || v.draft || v.busy || HasExtras(doc,v)) return false;
+        }
         bool hint=PendingHint(doc,v);
         if (v.chat!=op.chat || Chat(doc)!=op.chat)
             throw new Exception("Open the saved project chat in Gemini and retry.");
@@ -557,7 +598,7 @@ partial class GeminiWindow
             (rows[1]=="\n" || rows[1]=="\r\n" || rows[1]=="\r");
     }
 
-    static bool HasEmptyPrompt(AutomationElement doc, View view)
+    static bool HasEmptyPrompt(AutomationElement doc, View view, bool verifiedPictures=false)
     {
         var editor=view.editor;
         if (!BlankEditor(editor.CachedClassName)) return false;
@@ -573,8 +614,8 @@ partial class GeminiWindow
         var second=walker.GetParentElement(paragraph);
         bool separate=first!=null && second!=null && client.CompareElements(label,paragraph)==0 &&
             client.CompareElements(first,editor)!=0 && client.CompareElements(second,editor)!=0;
-        return EmptyPromptShape(view.editorText,editor.CachedClassName,view.send!=null,
-            rows.Select(e=>e.CachedName).ToArray(),separate,HasExtras(doc,view)) &&
+        return EmptyPromptShape(view.editorText,editor.CachedClassName,!verifiedPictures && view.send!=null,
+            rows.Select(e=>e.CachedName).ToArray(),separate,!verifiedPictures && HasExtras(doc,view)) &&
             EditorUnchanged(view,view.editorText);
     }
     // UIA can return the follow-up hint as Value even on the blank Chat page.
@@ -911,11 +952,12 @@ partial class GeminiWindow
             foreach (var process in clients) process.Dispose();
             return new { running = clients.Length != 0 };
         }
+        if (op.op == "setup_status") return SetupStatus();
         if (op.op == "open") return OpenDesktop();
         if (op.op == "warm_start") return WarmStart();
         if (op.op == "usage" || op.op == "sync_usage") return ReadUsage(op.op=="sync_usage");
         if (op.op == "resume_usage") return ResumeUsageChat(op.target,op.work);
-        var doc = Document(op.op=="inspect");
+        var doc = Document(op.op=="inspect" || op.op=="read");
         if (op.op != "inspect" && (String.IsNullOrEmpty(op.chat) || Chat(doc) != op.chat))
             throw new Exception("请在 Gemini 切回本项目绑定的对话。");
         var v = new View(doc,op.op=="read" || (op.op=="inspect" && op.plain));
@@ -926,7 +968,7 @@ partial class GeminiWindow
             bool temporary=Temporary(doc);
             return new { v.title, v.chat, v.last, v.busy, v.draft, v.taskMode, model=CurrentModel(doc,!v.taskMode), blank = v.query == null && v.answer == null,
                 hasQuery = v.query != null, hasAnswer = v.answer != null, hasSend = v.send != null,
-                pendingHint = PendingHint(doc,v),
+                pendingHint = PendingHint(doc,v), hasAttachments = v.draft && HasExtras(doc,v),
                 hasStop = v.stopCount == 1,
                 plainDraft=!temporary && CanPreserve(doc,v),
                 temporary, activity=v.busy && !temporary && !v.taskMode ? v.activity : "",
@@ -982,6 +1024,25 @@ partial class GeminiWindow
                 Temporary(doc) || Chat(doc)!=op.chat || op.chat==Home(op.chat) || Windows().Single()!=hwnd)
                 return new { restored=false };
             background=BackgroundWindow.Prepare(hwnd,op.work);
+            return new { restored=background.Active, background=background.Active };
+        }
+        if (op.op == "wake_echo")
+        {
+            // After Invoke a covered renderer can keep showing the old
+            // question, answer and even the original draft. Repaint only
+            // that exact frame. This operation cannot edit or submit.
+            var hwnd=Windows().Single();
+            if (op.plain || op.preserveDraft || op.pictures!=null || !v.taskMode ||
+                v.busy || v.stopCount!=0 || v.query==null || v.answer==null || Temporary(doc) ||
+                v.chat==Home(v.chat) || String.IsNullOrEmpty(op.after) || v.last!=op.after ||
+                String.IsNullOrEmpty(op.queryId) || v.queryId!=op.queryId ||
+                !Regex.IsMatch(op.body??"", @"^\[GCX/[0-9a-f]{16}\] 你是本地项目的规划和验收者。") ||
+                (v.draft ? !MatchesTaskDraft(op,doc,v) : HasExtras(doc,v)) ||
+                v.query.CurrentAutomationId!=op.queryId || v.answer.CurrentAutomationId!=op.after ||
+                !EditorUnchanged(v,v.editorText) || Chat(doc)!=op.chat || Windows().Single()!=hwnd ||
+                GetForegroundWindow()==hwnd || Cloaked(hwnd))
+                return new { restored=false };
+            background=BackgroundWindow.Prepare(hwnd,true);
             return new { restored=background.Active, background=background.Active };
         }
         if (op.op == "wake_reply")
@@ -1059,7 +1120,7 @@ partial class GeminiWindow
                     !CanPreserve(doc,current) || EditorText(current.editor)!=v.editorText)) ||
                 Temporary(doc) || Chat(doc) != op.chat || Chat(link) != (restore ? op.target : Home(op.chat)))
                 throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
-            if (Windows().Single()!=hwnd || client.AutoSetFocus!=0)
+            if (Windows().Single()!=hwnd || client.AutoSetFocus!=0 || (op.idleHome && GetForegroundWindow()==hwnd))
                 throw new Exception("The Gemini control changed. Check the chat before trying again.");
             background.EnsureBackground();
             invoke.Invoke();
@@ -1081,6 +1142,7 @@ partial class GeminiWindow
             }
             if (Chat(doc) != op.chat) throw new Exception("已切换会话，未接收消息。");
             return new { v.chat, v.last, v.busy, v.draft, v.taskMode, question, response, previous, reply, v.queryId,
+                hasAttachments=v.draft && HasExtras(doc,v),
                 plainDraft=!temporary && CanPreserve(doc,v), draftSaved=!v.taskMode && File.Exists(DraftPath(v.chat)),
                 imageCount=temporary || v.taskMode ? 0 : v.images.Count,
                 hasStop=v.stopCount==1 && v.stop.CurrentIsEnabled!=0,
@@ -1095,15 +1157,29 @@ partial class GeminiWindow
         if (Temporary(doc)) throw new Exception("请关闭临时聊天模式并新建任务。");
         if (String.IsNullOrEmpty(op.after) && (v.chat != Home(v.chat) || v.query != null || v.answer != null))
             throw new Exception("A blank Gemini chat could not be verified. Nothing was sent.");
+        var window=Windows().Single();
+        if (op.reuseReport)
+        {
+            // Never fill, clear, select a model, or upload on this path. A
+            // background Chromium editor can retain its internal focus flag.
+            // Yield to the user if the actual Gemini window comes forward.
+            if (op.pictures!=null || GetForegroundWindow()==window || !MatchesTaskDraft(op,doc,v))
+                throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
+            background=BackgroundWindow.Prepare(window);
+            var submit=ReadySend(op,window);
+            if (submit==null) throw new Exception("Gemini editor is unavailable. Nothing was sent.");
+            submit();
+            return new { sent=true, verify=true, background=background.Active, echoQuery=v.queryId };
+        }
         if (v.last != op.after || v.busy || v.draft!=op.preserveDraft ||
             (op.preserveDraft && (!op.plain || !CanPreserve(doc,v))))
             throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
-        var window=Windows().Single();
         // An ordinary task editor often updates in place. Moving a responsive
         // window can invalidate the placement between SetValue and Invoke.
         // Still prepare minimized windows, new chats and model changes up front.
         bool warm=op.plain || String.IsNullOrEmpty(op.after) || CurrentModel(doc,false)!=op.model;
-        background=BackgroundWindow.Prepare(window,warm);
+        if (op.pictures!=null) PrepareUploadWindow(window);
+        background=BackgroundWindow.Prepare(window,warm && op.pictures==null);
         string original=null;
         if (op.preserveDraft)
         {
@@ -1117,8 +1193,10 @@ partial class GeminiWindow
             if (replace) original=v.editorText;
         }
         if (original==null) PrepareMode(op,window);
-        Submit(op,window,original);
-        return new { sent=true, verify=true, background=background.Active };
+        if (op.pictures!=null) UploadAndSubmit(op,window);
+        else Submit(op,window,original);
+        return new { sent=true, verify=true, background=background.Active,
+            echoQuery=op.plain || op.pictures!=null ? "" : v.queryId };
     }
     // Chromium can replace the editor, document or Send button on a render.
     // Retry discovery against a fresh tree, never the final button action.
@@ -1156,8 +1234,10 @@ partial class GeminiWindow
             wait(150);
             try
             {
-                if (i==2 || i==6) refresh();
                 invoke = prepare();
+                // A slow accessibility frame may already contain the complete
+                // draft. Probe it before disturbing the window placement.
+                if (invoke==null && (i==2 || i==6)) refresh();
             }
             catch (Exception ex) { if (!Stale(ex)) throw; }
         }
@@ -1168,17 +1248,66 @@ partial class GeminiWindow
         invoke();
     }
 
-    static View CheckedView(Input op, IntPtr window, out AutomationElement doc)
+    static View CheckedView(Input op, IntPtr window, out AutomationElement doc, bool settling=false)
     {
         background.EnsureBackground();
-        if (Windows().Single() != window || client.AutoSetFocus != 0)
+        var windows=Windows();
+        if (settling && windows.Count==0) { doc=null; return null; }
+        if (windows.Single() != window || client.AutoSetFocus != 0)
             throw new Exception("The Gemini control changed. Check the chat before trying again.");
-        doc = Document();
-        var view = new View(doc);
+        View view;
+        try
+        {
+            doc = Document();
+            view = new View(doc);
+        }
+        catch (MissingView)
+        {
+            if (!settling) throw;
+            doc=null;
+            return null;
+        }
+        if (settling && view.chat==op.chat && view.last=="" && !String.IsNullOrEmpty(op.after) &&
+            view.stopCount==0) return null;
         if (view.chat != op.chat || view.last != op.after || view.busy || Temporary(doc) ||
             (String.IsNullOrEmpty(op.after) && (view.query != null || view.answer != null)))
             throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
         return view;
+    }
+
+    static Action ReadySend(Input op, IntPtr window)
+    {
+        AutomationElement doc;
+        var ready = CheckedView(op,window,out doc,settling:op.pictures!=null);
+        if (ready==null) return null;
+        VerifyMode(doc,op);
+        if (op.reuseReport && !MatchesTaskDraft(op,doc,ready))
+            throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
+        if (ready.send == null || EditorText(ready.editor) != op.body) return null;
+        var send = ready.send.GetCurrentPattern(InvokePattern.Pattern.Id) as UI.IUIAutomationInvokePattern;
+        if (send == null) return null;
+        // Replacing the draft can also replace the attachment nodes. Wait
+        // for all of them again, without filling the editor a second time.
+        if (op.pictures!=null && !MatchesPictures(doc,ready,op)) return null;
+        if ((op.pictures==null && HasExtras(doc,ready)) || ready.send.CurrentIsEnabled==0 ||
+            Chat(doc) != op.chat || EditorText(ready.editor) != op.body)
+            throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
+        return new Action(delegate {
+            background.EnsureBackground();
+            if (op.reuseReport && (GetForegroundWindow()==window || Windows().Single()!=window ||
+                ready.answer.CurrentAutomationId!=op.after || ready.send.CurrentIsEnabled==0 ||
+                Chat(doc)!=op.chat || HasExtras(doc,ready) || ValueOf(ready.editor)!=op.body))
+                throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
+            sendAttempted=true;
+            try { send.Invoke(); }
+            catch (Exception ex)
+            {
+                // The control can disappear as the first chat gets its URL.
+                // Observe the exact user echo and reply. Never click twice.
+                if (!Stale(ex) || (!op.plain && (String.IsNullOrEmpty(op.after) ||
+                    !op.body.StartsWith("[GCX/",StringComparison.Ordinal)))) throw;
+            }
+        });
     }
 
     static void Submit(Input op, IntPtr window,string original)
@@ -1187,10 +1316,13 @@ partial class GeminiWindow
         // provider that supplied the element, without a second native client.
         Deliver(delegate {
             AutomationElement doc;
-            var view = CheckedView(op,window,out doc);
+            var view = CheckedView(op,window,out doc,settling:op.pictures!=null);
+            if (view==null) return null;
             VerifyMode(doc,op);
             string text = view.editorText;
-            if (original==null ? view.draft : (text!=original || !CanPreserve(doc,view)))
+            if (op.pictures!=null && !MatchesPictures(doc,view,op)) return null;
+            if (op.pictures!=null ? !BlankWithPictures(doc,view) :
+                original==null ? view.draft : (text!=original || !CanPreserve(doc,view)))
             {
                 throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
             }
@@ -1204,29 +1336,7 @@ partial class GeminiWindow
                 promptWritten=true;
                 value.SetValue(op.body);
             });
-        }, delegate {
-            AutomationElement doc;
-            var ready = CheckedView(op,window,out doc);
-            VerifyMode(doc,op);
-            if (ready.send == null || EditorText(ready.editor) != op.body) return null;
-            var send = ready.send.GetCurrentPattern(InvokePattern.Pattern.Id) as UI.IUIAutomationInvokePattern;
-            if (send == null) return null;
-            if (HasExtras(doc,ready) || ready.send.CurrentIsEnabled==0 ||
-                Chat(doc) != op.chat || EditorText(ready.editor) != op.body)
-                throw new Exception("The Gemini chat changed or has a draft. Nothing was sent.");
-            return new Action(delegate {
-                background.EnsureBackground();
-                sendAttempted=true;
-                try { send.Invoke(); }
-                catch (Exception ex)
-                {
-                    // The control can disappear as the first chat gets its URL.
-                    // Observe the exact user echo and reply. Never click twice.
-                    if (!Stale(ex) || (!op.plain && (String.IsNullOrEmpty(op.after) ||
-                        !op.body.StartsWith("[GCX/",StringComparison.Ordinal)))) throw;
-                }
-            });
-        }, delegate {
+        }, ()=>ReadySend(op,window), delegate {
             // A covered renderer can stop updating even while not minimized.
             // Only request a frame if the exact draft has not appeared yet.
             if (GetForegroundWindow()==window) return;
@@ -1236,6 +1346,9 @@ partial class GeminiWindow
             {
                 background.Dispose();
                 background=BackgroundWindow.Prepare(window,true);
+                // Staging already repaints the covered renderer. Avoid an
+                // immediate second minimize/restore between fill and send.
+                return;
             }
             background.Refresh();
         }, Thread.Sleep);
@@ -1308,6 +1421,6 @@ partial class GeminiWindow
             Console.WriteLine(Json.Serialize(FailureDetails(e,beforeSend,promptWritten,draftEditAttempted)));
             return 1;
         }
-        finally { if (background!=null) background.Dispose(); }
+        finally { if (background!=null) background.Dispose(); RestoreAfterUpload(); }
     }
 }

@@ -54,6 +54,42 @@ static class DeliveryChecks
         var deliver=(Deliver)Delegate.CreateDelegate(typeof(Deliver),method);
         if (pipe) { SimulateTurn(deliver,folder); return; }
         var flags=BindingFlags.Static|BindingFlags.NonPublic;
+        var verify=method.DeclaringType.GetMethod("VerifyPictures",flags);
+        string[] files={"g0123456789ab1.jpg","gfedcba9876542.jpg"};
+        var labels=new[]{files[0],files[1]};
+        if (!(bool)verify.Invoke(null,new object[]{files,labels,2,false}) ||
+            (bool)verify.Invoke(null,new object[]{files,labels,3,false}) ||
+            (bool)verify.Invoke(null,new object[]{files,new[]{labels[0]},2,false}) ||
+            (bool)verify.Invoke(null,new object[]{files,new[]{labels[1],labels[0]},2,false}) ||
+            (bool)verify.Invoke(null,new object[]{files,new[]{labels[0],"other.jpg"},2,false}) ||
+            (bool)verify.Invoke(null,new object[]{files,new[]{labels[0],null},2,false}) ||
+            (bool)verify.Invoke(null,new object[]{files,labels,2,true}))
+            throw new Exception("Every uploaded image must be unambiguously confirmed.");
+        var awaitPictures=(Func<Func<bool>,Action<int>,bool>)Delegate.CreateDelegate(
+            typeof(Func<Func<bool>,Action<int>,bool>),method.DeclaringType.GetMethod("AwaitPictures",flags));
+        string[] three={"g0123456789ab1.jpg","g0123456789ab2.jpg","g0123456789ab3.jpg"};
+        int reads=0;
+        if (!awaitPictures(delegate {
+            switch(++reads) {
+                case 1: return false; // modal has not released its owner
+                case 2: throw new COMException("renderer not responding yet");
+                case 3: return (bool)verify.Invoke(null,new object[]{three,new[]{three[0]},1,false});
+                case 4: return true;
+                case 5: throw Missing(); // the first complete preview was replaced
+                case 6: return (bool)verify.Invoke(null,new object[]{three,three,3,true});
+                default: return (bool)verify.Invoke(null,new object[]{three,three,3,false});
+            }
+        },delegate {}) || reads!=8)
+            throw new Exception("A file picker close requires two matching, stable observations.");
+        reads=0;
+        if (awaitPictures(()=>++reads%2==0,delegate {}) || reads!=80)
+            throw new Exception("An unstable attachment set cannot authorize a write.");
+        reads=0;
+        try {
+            awaitPictures(delegate { reads++; throw new InvalidOperationException("changed chat"); },delegate {});
+            throw new Exception("Lost the hard stop for a changed chat.");
+        } catch(InvalidOperationException) {}
+        if (reads!=1) throw new Exception("The wrong chat must not be retried.");
         var ready=(Func<string,string,bool,bool,bool,bool>)Delegate.CreateDelegate(
             typeof(Func<string,string,bool,bool,bool,bool>), method.DeclaringType.GetMethod("WorkSourceReady",flags));
         if (!ready("last","last",false,false,false) || ready("last","",false,false,false) ||
@@ -111,6 +147,23 @@ static class DeliveryChecks
             throw new Exception("Limits recovery must stay in one account and require an exact saved chat.");
         var sameTurn=(Func<bool,string,string,bool,string,string,bool>)Delegate.CreateDelegate(
             typeof(Func<bool,string,string,bool,string,string,bool>),method.DeclaringType.GetMethod("SameUsageTurn",flags));
+        var usageOrigin=(Func<string,string,bool>)Delegate.CreateDelegate(
+            typeof(Func<string,string,bool>),method.DeclaringType.GetMethod("UsageOriginMatches",flags));
+        if (!usageOrigin(site+"settings/usage",site+"app") ||
+            !usageOrigin(site+"u/2/usage-limits?pli=1",site+"u/2/app/abc") ||
+            usageOrigin(site+"u/1/settings/usage",site+"u/2/app/abc") ||
+            usageOrigin(site+"usage",site+"u/1/app") ||
+            usageOrigin(site+"settings/general",site+"app") ||
+            usageOrigin(site+"settings/usage","https://example.com/app"))
+            throw new Exception("Quota data and the return link must belong to the original Gemini account.");
+        var usageMenu=(Func<bool,int,string,bool>)Delegate.CreateDelegate(
+            typeof(Func<bool,int,string,bool>),method.DeclaringType.GetMethod("UsageMenuMatches",flags));
+        const string settingsPanel="mat-mdc-menu-panel desktop-settings-menu expanded ia-redesign";
+        if (!usageMenu(false,1,settingsPanel) || !usageMenu(true,1,"mat-mdc-menu-panel") ||
+            usageMenu(false,1,"other-desktop-settings-menu") || usageMenu(false,1,null) ||
+            usageMenu(false,1,"mat-mdc-menu-panel model-picker") ||
+            usageMenu(false,2,settingsPanel) || usageMenu(true,2,settingsPanel) || usageMenu(true,0,null))
+            throw new Exception("Only a unique settings menu may be reused for the quota check.");
         if (!sameTurn(false,"","",false,"","") || !sameTurn(true,"q","r",true,"q","r") ||
             sameTurn(true,"q","r",true,"","") || sameTurn(true,"q","r",false,"q","r") ||
             sameTurn(true,"q","r",true,"q","") || sameTurn(true,"q","r",true,"different","r"))
@@ -273,8 +326,16 @@ static class DeliveryChecks
             if (++checks==1) throw Missing();
             return checks==2 ? null : send();
         },refresh,wait);
-        if (finds!=2 || fills!=1 || checks!=3 || frames!=1 || clicks!=1)
+        if (finds!=2 || fills!=1 || checks!=3 || frames!=0 || clicks!=1)
             throw new Exception("Stale editor recovery failed.");
+
+        // An already available third frame must not depend on moving the
+        // window. A failed move here used to strand the completed report.
+        checks=fills=clicks=0;
+        deliver(editor,()=>++checks==3 ? send() : null,
+            ()=>{ throw new InvalidOperationException("background unavailable"); },wait);
+        if (checks!=3 || fills!=1 || clicks!=1)
+            throw new Exception("A ready draft was disrupted by a repaint.");
 
         // Minimized renderer acknowledged SetValue but published neither
         // the draft nor the Send button until it got another frame.

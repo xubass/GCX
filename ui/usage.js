@@ -41,6 +41,8 @@ function setupUsage(){
     if(!data.status)return data.loading?t("Checking quota…"):t("Refresh to check quota.");
     if(id==="codex")return data.status==="missing"?t("Codex CLI was not found."):t("Check your Codex CLI sign-in and connection.");
     if(data.status==="offline")return t("Open Gemini Desktop to check your limits.");
+    if(data.status==="closed"&&data.reason==="return-link")return t("GCX could not verify the link back to this chat. Expand the Gemini sidebar and try again.");
+    if(data.status==="closed"&&data.reason==="settings-menu")return t("GCX could not identify Usage limits in Gemini settings. Close any other menu and try again.");
     if(data.status==="closed")return t("Gemini limit panel was not available.");
     if(data.status==="busy")return t("Another GCX operation is using Gemini.");
     if(data.status==="foreground")return t("Switch back to GCX so Gemini can be checked in the background.");

@@ -60,8 +60,10 @@ class DesktopAssets(unittest.TestCase):
         template = Template()
         template.feed((UI / "index.html").read_text(encoding="utf-8"))
         required = template.labels | set(MESSAGES.values()) | {english("未知状态")}
+        upload = (ROOT / "desktop/Upload.cs").read_text(encoding="utf-8")
+        required.update(re.findall(r'const string Upload\w+="([^"]+)"', upload))
         required.update(kind for _, _, kind in AUTHORS.values() if kind and kind != "Antigravity")
-        app = "\n".join((UI / file).read_text(encoding="utf-8") for file in ("app.js","replies.js","history.js","usage.js","settings.js"))
+        app = "\n".join((UI / file).read_text(encoding="utf-8") for file in ("app.js","replies.js","history.js","usage.js","settings.js","onboarding.js","collaboration.js","chats.js"))
         required.update(re.findall(r'\bt\("([^"]+)"', app))
         self.assertEqual(required - catalog.keys(), set())
         for key, localized in catalog.items():

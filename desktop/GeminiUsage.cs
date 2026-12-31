@@ -112,19 +112,25 @@ partial class GeminiWindow
         return NavigationLink(doc,home,chat==home ? null : chat);
     }
 
-    internal static bool SameUsageAccount(string page, string target)
+    // An empty home page is a valid origin of a quota check, but never a
+    // saved project destination for the reconnect operation.
+    internal static bool UsageOriginMatches(string page, string target)
     {
         if (String.IsNullOrEmpty(page) || String.IsNullOrEmpty(target) ||
-            !ChatUrl.IsMatch(target) || target.Contains("?") || target.EndsWith("/") ||
-            target==Home(target)) return false;
+            !ChatUrl.IsMatch(target) || target.Contains("?") || target.EndsWith("/")) return false;
         // Include the exact optional /u/N route. Never infer an account from
         // a conversation title, the first sidebar link or a default profile.
         var route=UsageUrl.Match(page);
         return route.Success && Home(target)==route.Groups[1].Value+"app";
     }
 
-    // Only an explicit connection to a saved chat may leave an already open
-    // limits page. Polling and quota reads never call this operation.
+    internal static bool SameUsageAccount(string page, string target)
+    {
+        return UsageOriginMatches(page,target) && target!=Home(target);
+    }
+
+    // Only a connection to a saved chat may leave an already open limits
+    // page. Reading a quota by itself never takes ownership of that page.
     static object ResumeUsageChat(string target, bool work)
     {
         var hwnd=Windows().Single();
@@ -169,22 +175,36 @@ partial class GeminiWindow
         }
     }
 
-    static bool OpenUsage(AutomationElement doc, string chat, BackgroundWindow guard)
+    internal static bool UsageMenuMatches(bool openedHere, int count, string classes)
     {
+        // A pre-existing menu must belong to the Gemini desktop settings
+        // trigger. An unrelated popover can have an identically labelled item.
+        return count==1 && (openedHere || (classes??"").Split((char[])null,
+            StringSplitOptions.RemoveEmptyEntries).Contains("desktop-settings-menu"));
+    }
+
+    static bool OpenUsage(AutomationElement doc, View origin, BackgroundWindow guard, out bool reused)
+    {
+        reused=false;
+        string chat=origin.chat;
         var menu=SettingsMenu(doc);
-        if (menu==null || (int)menu.CurrentExpandCollapseState!=0) return false;
-        bool invoked=false;
+        if (menu==null) return false;
+        var state=(ExpandCollapseState)menu.CurrentExpandCollapseState;
+        if (state!=ExpandCollapseState.Collapsed && state!=ExpandCollapseState.Expanded) return false;
+        bool openedHere=state==ExpandCollapseState.Collapsed;
+        if (openedHere && Under(doc,Is(ControlType.Menu)).Any()) return false;
         guard.EnsureBackground();
-        menu.Expand();
+        bool invoked=false;
         try
         {
+            if (openedHere) menu.Expand();
             for(int i=0;i<8;i++)
             {
-                Thread.Sleep(140);
+                if (openedHere || i>0) Thread.Sleep(140);
                 guard.EnsureBackground();
                 if (Chat(doc)!=chat) break;
                 var menus=Under(doc,Is(ControlType.Menu)).Take(2).ToArray();
-                if (menus.Length==1)
+                if (UsageMenuMatches(openedHere,menus.Length,menus.Length==1 ? menus[0].CurrentClassName : null))
                 {
                     var items=Under(menus[0],client.CreateOrCondition(Is(ControlType.MenuItem),Is(ControlType.Button)),
                         AutomationElementIdentifiers.NameProperty);
@@ -193,6 +213,16 @@ partial class GeminiWindow
                     {
                         var invoke=usage[0].GetCurrentPattern(InvokePattern.Pattern.Id) as NativeUI.IUIAutomationInvokePattern;
                         if (invoke==null || Chat(doc)!=chat) return false;
+                        // The editor, reply and return link can change while the
+                        // menu is painting. Validate all three before leaving.
+                        View latest;
+                        if (UsageBlocked(doc,chat,out latest)!="" ||
+                            !SameUsageTurn(origin.taskMode,origin.queryId,origin.last,
+                                           latest.taskMode,latest.queryId,latest.last) ||
+                            (ExpandCollapseState)menu.CurrentExpandCollapseState!=ExpandCollapseState.Expanded ||
+                            ReturnLink(doc,chat)==null || Chat(doc)!=chat || client.AutoSetFocus!=0)
+                            return false;
+                        reused=!openedHere;
                         invoked=true;
                         InvokeUsageControl(invoke,guard);
                         return true;
@@ -204,8 +234,9 @@ partial class GeminiWindow
         }
         finally
         {
-            // The previous menu no longer exists after a route change.
-            if (!invoked && Chat(doc)==chat && (int)menu.CurrentExpandCollapseState==1)
+            // Never close a menu that was already open if the check failed.
+            if (openedHere && !invoked && Chat(doc)==chat &&
+                (ExpandCollapseState)menu.CurrentExpandCollapseState==ExpandCollapseState.Expanded)
             {
                 guard.EnsureBackground();
                 menu.Collapse();
@@ -226,8 +257,9 @@ partial class GeminiWindow
             {
                 var doc=UsageDocument(hwnd);
                 if (doc==null) continue;
-                bool page=UsagePage(ValueOf(doc));
-                if (!page && Chat(doc)!=chat) break;
+                string url=ValueOf(doc);
+                bool page=UsagePage(url);
+                if (page ? !UsageOriginMatches(url,chat) : Chat(doc)!=chat) return null;
                 var fields=UsageValues(doc,page);
                 if (fields==null) continue;
                 // Let both rows settle if Chromium paints the periods separately.
@@ -300,12 +332,12 @@ partial class GeminiWindow
                                       current.taskMode,current.queryId,current.last)) return true;
                     continue;
                 }
-                if (!UsagePage(ValueOf(doc))) return false;
+                if (!UsageOriginMatches(ValueOf(doc),chat)) return false;
                 if (invoked) continue;
                 var link=ReturnLink(doc,chat);
                 if (link==null) continue;
                 var action=link.GetCurrentPattern(InvokePattern.Pattern.Id) as NativeUI.IUIAutomationInvokePattern;
-                if (action==null || Chat(link)!=chat || !UsagePage(ValueOf(doc))) continue;
+                if (action==null || Chat(link)!=chat || !UsageOriginMatches(ValueOf(doc),chat)) continue;
                 invoked=true;
                 InvokeUsageControl(action,guard);
             }
@@ -332,14 +364,16 @@ partial class GeminiWindow
             if (blocked!="") return new {status=blocked};
             if (!SameUsageTurn(origin.taskMode,origin.queryId,origin.last,ready.taskMode,ready.queryId,ready.last))
                 return new {status="deferred"};
-            if (ReturnLink(doc,chat)==null || !OpenUsage(doc,chat,guard)) return new {status="closed"};
+            bool reused;
+            if (ReturnLink(doc,chat)==null) return new {status="closed",reason="return-link"};
+            if (!OpenUsage(doc,ready,guard,out reused)) return new {status="closed",reason="settings-menu"};
             string[] fields;
             bool restored;
             try { fields=WaitForUsage(hwnd,chat,guard); }
             finally { restored=RestoreUsageOrigin(hwnd,ready,guard); }
-            if (!restored) return new {status="restore"};
-            if (fields==null) return new {status="unavailable"};
-            return new {status="panel",fields};
+            if (!restored) return new {status="restore",reused};
+            if (fields==null) return new {status="unavailable",reused,restored};
+            return new {status="panel",fields,reused,restored};
         }
     }
 

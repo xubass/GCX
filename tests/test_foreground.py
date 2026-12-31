@@ -169,6 +169,17 @@ class ForegroundTests(TestCase):
         proc.kill.assert_not_called()
         create.assert_called_once()
 
+    def test_only_an_upload_requests_foreground_for_its_waiting_worker(self):
+        normal,create=self.helper('{"sent":true,"background":false}\n')
+        upload=Mock(pid=951,stdin=io.StringIO(),stdout=io.StringIO('{"sent":true,"background":false}\n'))
+        create.side_effect=[normal,upload]
+        callback=self.desktop._allow_upload=Mock(side_effect=lambda pid:self.assertEqual(upload.stdin.getvalue(),""))
+        args=("https://gemini.google.com/app/test","last","[GCX/0123456789abcdef] receipt")
+        self.desktop.send(*args)
+        callback.assert_not_called()
+        self.desktop.send(*args,pictures=[b"jpg"])
+        callback.assert_called_once_with(951)
+
     def test_confirm_only_after_observing_our_question(self):
         prompt="[GCX/123] check the version"
         self.desktop.call.side_effect=[
@@ -191,6 +202,40 @@ class ForegroundTests(TestCase):
             self.desktop.send("chat","old",prompt)
         self.assertAlmostEqual(sleep.call_args.args[0],0.7)
         self.assertEqual([c.args[0] for c in self.desktop.call.call_args_list],["send"]+["read"]*5)
+
+    def test_stalled_echo_repaints_only_the_unchanged_origin_and_never_resends(self):
+        chat="https://gemini.google.com/app/project"
+        body="[GCX/0123456789abcdef] 你是本地项目的规划和验收者。"
+        old=dict(chat=chat,last="answer",queryId="q1",taskMode=True,temporary=False,
+                 question="earlier",busy=False,draft=True)
+        for change in ({},dict(last="another"),dict(queryId="q2"),dict(temporary=True),
+                       dict(busy=True),dict(taskMode=False)):
+            self.desktop.call.reset_mock()
+            self.desktop.call.side_effect=[dict(sent=True,verify=True,echoQuery="q1")]+[
+                dict(old,**change)]*4+[RuntimeError("renderer did not refresh")]
+            with self.assertRaises(DeliveryPending):
+                self.desktop.send(chat,"answer",body,reuse_report=True)
+            expected=["send"]+["read"]*4+([] if change else ["wake_echo"])
+            self.assertEqual([c.args[0] for c in self.desktop.call.call_args_list],expected)
+            if not change:
+                self.desktop.call.assert_called_with("wake_echo",chat=chat,after="answer",queryId="q1",body=body)
+
+    def test_repaint_after_invoke_is_observation_and_needs_two_stable_samples(self):
+        chat="https://gemini.google.com/app/project"
+        body="[GCX/0123456789abcdef] 你是本地项目的规划和验收者。"
+        old=dict(chat=chat,last="answer",queryId="q1",taskMode=True,temporary=False,
+                 question="earlier",busy=False,draft=False)
+        new=dict(old,last="new",queryId="q2",question=body,response='{"gcx":"0123456789abcdef","action":"done","text":"ok"}')
+        self.desktop.call.side_effect=[dict(sent=True,verify=True,echoQuery="q1")]+[old]*4+[
+            dict(restored=True,background=True),new,new]
+        with self.assertRaises(DeliveryPending):
+            self.desktop.send(chat,"answer",body)
+        self.assertEqual(self.desktop.read(chat),new)
+        self.assertTrue(self.desktop._background)
+        self.assertEqual(self.desktop.read(chat),new)
+        self.assertIsNone(self.desktop._background)
+        self.assertEqual([c.args[0] for c in self.desktop.call.call_args_list],
+                         ["send"]+["read"]*4+["wake_echo","read","read"])
 
     def test_unconfirmed_click_does_not_repeat(self):
         for changed in ("chat","other"):
@@ -261,6 +306,18 @@ class ForegroundTests(TestCase):
                 self.desktop.send("chat","id","hello",plain=plain)
             self.assertIs(type(raised.exception),expected)
             create.assert_called_once()
+
+    def test_reuse_report_is_text_only_and_cannot_fall_back_to_writing(self):
+        chat="https://gemini.google.com/app/project"
+        text="[GCX/0123456789abcdef] receipt"
+        for extra in (dict(plain=True),dict(pictures=[b"test"]),dict(preserve_draft=True)):
+            with self.assertRaises(NotSubmitted):
+                self.desktop.send(chat,"id",text,reuse_report=True,**extra)
+        self.desktop.call.assert_not_called()
+        self.desktop.call.side_effect=EditorNotReady()
+        with self.assertRaises(EditorNotReady):
+            self.desktop.send(chat,"id",text,reuse_report=True)
+        self.desktop.call.assert_called_once_with("send",chat=chat,after="id",body=text,model="Neon",reuseReport=True)
 
     def test_invoke_error_is_not_evidence_of_a_failed_send(self):
         proc,create=self.helper('{"error":"uncertain","beforeSend":false}\n')

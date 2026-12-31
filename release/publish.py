@@ -32,6 +32,8 @@ def digest(path):
 
 def inputs():
     yield from (ROOT / name for name in ("console.pyw", "gcxctl.py", "gcx_dispatch.py"))
+    # Only the reviewed runtime files, never a developer's skill or account directory.
+    yield from (ROOT / "components" / name for name in ("bridge.py", "delegate.py", "oil-delegate.LICENSE"))
     for folder, suffixes in (("gcx", {".py"}), ("ui", {".js", ".html", ".css", ".svg", ".ico", ".txt"}),
                              ("skills/gcx", {".md", ".yaml"})):
         for item in (ROOT / folder).rglob("*"):

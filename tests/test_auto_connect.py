@@ -39,6 +39,33 @@ class DesktopTests(unittest.TestCase):
         self.desktop.inspect=Mock(side_effect=views)
         return self.desktop.auto_connect(self.stop,self.stages.append)
 
+    def test_idle_restore_uses_guarded_navigation_only(self):
+        chat=screen("/saved")["chat"]
+        self.desktop.inspect=Mock(return_value=screen("/saved"))
+        with patch("gcx.adapters.time.sleep"):
+            self.assertEqual(self.desktop.restore_idle(chat,"home")["chat"],chat)
+            self.desktop.call.assert_called_once_with("restore_chat",chat=screen()["chat"],after="",
+                                                     target=chat,work=True,idleHome=True)
+            self.desktop.call.reset_mock()
+            self.desktop.call.return_value={"opened":False,"occupied":True}
+            self.assertIsNone(self.desktop.restore_idle(chat,"usage"))
+            self.desktop.call.assert_called_once_with("resume_usage",target=chat,work=True)
+            self.assertIsNone(self.desktop.restore_idle("https://example.org/app/no","home"))
+            self.assertIsNone(self.desktop.restore_idle(chat,"chat"))
+            self.desktop.call.assert_called_once()
+            self.desktop.send.assert_not_called()
+
+    def test_background_startup_does_not_take_over_another_chat(self):
+        chat=screen("/saved")["chat"]
+        for origin in (screen("/personal",foreground=False),screen(foreground=True,editorEnabled=True),
+                       screen(foreground=False,editorEnabled=True,draft=True)):
+            self.desktop.inspect=Mock(return_value=origin)
+            self.desktop.call.reset_mock()
+            with self.assertRaises(RuntimeError):
+                self.desktop.reconnect(chat,self.stop,idle_only=True)
+            self.desktop.call.assert_called_once_with("open")
+        self.desktop.send.assert_not_called()
+
     def test_only_confirmed_process_exit_allows_idle_restart(self):
         self.desktop.call.side_effect=[{"running":True},{},{"running":False}]
         self.assertFalse(self.desktop.exited())
@@ -87,11 +114,28 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(wait.call_count,2)
         self.desktop.send.assert_not_called()
 
-    def test_busy_and_draft_have_distinct_guidance(self):
+    def test_busy_draft_and_attachments_have_distinct_guidance(self):
         with self.assertRaisesRegex(RuntimeError,"still replying"):
             Desktop._ready(screen("/old",busy=True))
         with self.assertRaisesRegex(RuntimeError,"unsent draft"):
             Desktop._ready(screen("/old",draft=True))
+        with self.assertRaisesRegex(RuntimeError,"unsent attachments"):
+            Desktop._ready(screen("/old",draft=True,hasAttachments=True))
+
+    def test_reconnect_can_only_observe_an_exact_pending_work_receipt(self):
+        text="[GCX/0123456789abcdef] receipt"
+        view=screen("/old",draft=True)
+        self.desktop.inspect=Mock(return_value=view)
+        self.desktop.call.side_effect=lambda op,**kw: {"matches":op=="check_task_draft" and kw==dict(
+            chat=view["chat"],after=view["last"],body=text)}
+        target=view["chat"]
+        self.assertEqual(self.desktop.reconnect(target,self.stop,report_draft=("m1",text)),view)
+        for change in (dict(),dict(report_draft=("m1",text+"!")),dict(report_draft=("other",text)),
+                       dict(work=False,report_draft=("m1",text))):
+            with self.assertRaisesRegex(RuntimeError,"unsent draft"):
+                self.desktop.reconnect(target,self.stop,**change)
+        self.assertEqual({c.args[0] for c in self.desktop.call.call_args_list},{"open","check_task_draft"})
+        self.desktop.send.assert_not_called()
 
     def test_minimized_answer_before_question_needs_a_frame_before_restore(self):
         loading=screen("/old",minimized=True,taskMode=False,hasQuery=False)
@@ -806,7 +850,8 @@ class AutoConnectControllerTests(unittest.TestCase):
         desktop=app.router.desktop=Desktop.__new__(Desktop)
         desktop.call=Mock(side_effect=[{"launched":True},{"loading":True},{"opened":True}])
         desktop.send=Mock()
-        desktop.inspect=Mock(side_effect=[screen(),screen(),screen("/old")])
+        home=screen(foreground=False,editorEnabled=True)
+        desktop.inspect=Mock(side_effect=[home,home,screen("/old")])
         desktop.read=Mock(return_value=screen("/old"))
         app.router.codex.dispatch=Mock()
         app.startup()
@@ -816,6 +861,7 @@ class AutoConnectControllerTests(unittest.TestCase):
         for key in ("job","phase","request","tag","chat","last"):
             self.assertEqual(after[key],before[key])
         desktop.read.assert_called_once_with(before["chat"])
+        self.assertTrue(desktop.call.call_args.kwargs["idleHome"])
         desktop.send.assert_not_called()
         app.router.codex.dispatch.assert_not_called()
 

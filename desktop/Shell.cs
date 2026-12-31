@@ -16,12 +16,13 @@ using Microsoft.Web.WebView2.WinForms;
 partial class Shell : Form
 {
     const string Origin = "https://gcx.local/index.html";
+    const string UploadRequest = "!allowUpload ";
     readonly WebView2 web = new WebView2();
     CoreWebView2Environment runtime;
     // Only the controller may retry a failed bootstrap, before any UI
     // command. A new host also gets a fresh STA and WebView2 environment.
     const int RetryStartup = 75;
-    readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength=24*1024*1024 };
     readonly string ui, profile;
     string workspace;
     bool connected, quitting, picking, releasing, released;
@@ -29,6 +30,8 @@ partial class Shell : Form
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     [DllImport("user32.dll")]
     static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint process);
     [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
     static extern int SetCurrentProcessExplicitAppUserModelID(string value);
 
@@ -209,6 +212,11 @@ partial class Shell : Form
         catch(Exception ex)
         {
             if (quitting || IsDisposed) return;
+            if (stage=="environment" && ex.GetBaseException() is WebView2RuntimeNotFoundException)
+            {
+                Fatal("WebView2 Runtime is missing.",76);
+                return;
+            }
             bool retry = !connected && TransientStartup(ex);
             Console.Error.WriteLine("GCX_WEBVIEW_START "+stage+" 0x"+ex.GetBaseException().HResult.ToString("X8"));
             Fatal(ex.Message,retry ? RetryStartup : 1);
@@ -228,13 +236,13 @@ partial class Shell : Form
         Text = "GCX  ·  " + new DirectoryInfo(path).Name;
         UpdateTrayLabel();
     }
-    void Browse(bool chinese)
+    void Browse(bool chinese, bool storage)
     {
         try
         {
-            string folder = FolderPicker.Open(Handle, chinese, workspace);
+            string folder = FolderPicker.Open(Handle, chinese, storage ? profile : workspace,storage);
             if (!String.IsNullOrEmpty(folder))
-                Output(new {cmd="picked",path=folder});
+                Output(new {cmd=storage ? "storagePicked" : "picked",path=folder});
         }
         catch (Exception ex)
         {
@@ -270,17 +278,17 @@ partial class Shell : Form
             }
             if (cmd == "startup") { StartupSetting(args); return; }
             if (cmd == "showWindow") { RestoreWindow(); return; }
-            if (cmd == "browse")
+            if (cmd == "browse" || cmd == "browseStorage")
             {
                 if (picking) return;
                 object language;
                 bool chinese = args.TryGetValue("language", out language) && (string)language == "zh-CN";
                 picking = true;
                 // Let WebView2 finish its callback before entering the modal message loop.
-                BeginInvoke((Action)(() => Browse(chinese)));
+                BeginInvoke((Action)(() => Browse(chinese,cmd=="browseStorage")));
                 return;
             }
-            if (cmd == "folder" || cmd == "picked") return; // Only the OS can supply a new path.
+            if (cmd == "folder" || cmd == "picked" || cmd == "storagePicked") return; // Only the OS can supply a new path.
             Console.WriteLine(e.WebMessageAsJson);
         }
         catch(Exception ex)
@@ -299,6 +307,14 @@ partial class Shell : Form
                 BeginInvoke((Action)(() => {
                     if (quitting || IsDisposed) return;
                     if (line == "!show") RestoreWindow();
+                    else if (connected && line.StartsWith(UploadRequest, StringComparison.Ordinal))
+                    {
+                        // Only the controller pipe can name the upload worker. Never
+                        // grant foreground rights to all processes or from the tray.
+                        int pid;
+                        if (GetForegroundWindow()==Handle && Int32.TryParse(line.Substring(UploadRequest.Length),out pid) && pid>0)
+                            AllowSetForegroundWindow((uint)pid);
+                    }
                     else if (line.StartsWith("!project "))
                         SetWorkspace(line.Substring(9));
                     else if (connected && line.StartsWith("!saveImage ",StringComparison.Ordinal))
@@ -334,6 +350,18 @@ partial class Shell : Form
             string launcher = Path.GetFullPath(Path.Combine(versionDir, @"..\..\GCX.exe"));
             if (File.Exists(Path.Combine(versionDir, "release.json")) && File.Exists(launcher))
                 System.Diagnostics.Process.Start(launcher);
+            return;
+        }
+        if (args.Length == 5 && args[0] == "--snapshot")
+        {
+            if (args[4]!="desktop" && args[4]!="mobile" && args[4]!="both")
+            {
+                Environment.ExitCode=1;
+                return;
+            }
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch(EntryPointNotFoundException) {}
+            Application.EnableVisualStyles();
+            Application.Run(new Snapshot(args[1],args[2],args[3],args[4]));
             return;
         }
         if (args.Length != 3 && !(args.Length == 4 && args[3] == "--tray")) return;
@@ -373,7 +401,7 @@ static class FolderPicker
     [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     static extern int SHCreateItemFromParsingName(string path, IntPtr context, ref Guid id, out IShellItem item);
 
-    public static string Open(IntPtr owner, bool chinese, string workspace)
+    public static string Open(IntPtr owner, bool chinese, string workspace, bool storage=false)
     {
         IFileDialog dialog = (IFileDialog)new FileOpenDialog();
         try
@@ -390,8 +418,10 @@ static class FolderPicker
                 catch (COMException) { /* The parent may have disappeared. Keep the system default. */ }
                 finally { Marshal.ReleaseComObject(start); }
             }
-            dialog.SetTitle(chinese ? "打开项目文件夹" : "Open project folder");
-            dialog.SetOkButtonLabel(chinese ? "打开项目" : "Open project");
+            dialog.SetTitle(storage ? (chinese ? "选择空文件夹存放 GCX 数据" : "Choose an empty folder for GCX data") :
+                (chinese ? "打开项目文件夹" : "Open project folder"));
+            dialog.SetOkButtonLabel(storage ? (chinese ? "选择文件夹" : "Select folder") :
+                (chinese ? "打开项目" : "Open project"));
             int result = dialog.Show(owner);
             if (result == unchecked((int)0x800704C7)) return null; // User cancelled.
             Marshal.ThrowExceptionForHR(result);

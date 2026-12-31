@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from gcx import adapters, reports
 from gcx.instance import ProjectLock, is_open
 from gcx.router import (ANSWER_TIMEOUT, WAIT_TIMEOUT, Router, MAX_STEPS, can_recheck,
-                        can_submit_report, interpret, recheck, submit_report)
+                        can_submit_report, interpret, pending_report_draft, recheck, submit_report)
 from gcx.state import Store, add_instruction, control, enqueue, queue_followup, queue_ready, start_next
 
 
@@ -38,6 +38,9 @@ class FakeScreen:
 
     def read(self,chat):
         return dict(self.view)
+
+    def matches_task_draft(self,chat,after,text):
+        return False
 
     def turn(self,question,response):
         self.count += 1
@@ -123,6 +126,54 @@ class LoopTests(unittest.TestCase):
         next_job=self.store.read()
         self.assertEqual(next_job["goal"],"另一项任务")
         self.assertFalse(next_job.get("instructions") or next_job.get("pending_instructions"))
+
+    def test_withdraw_before_dispatch_removes_only_the_pending_instruction(self):
+        self.start()
+        job=self.store.read()["job"]
+        self.steer("撤回这条")
+        event=self.store.events()[-1][0]
+        self.assertEqual(self.store.withdraw_instruction(job,event),"撤回这条")
+        self.assertNotIn("pending_instructions",self.store.read())
+        self.response("read")
+        self.check("run")
+        def during_dispatch(*args,**kwargs):
+            self.steer("保留样式")
+            self.steer("不要保留这句")
+            self.store.withdraw_instruction(job,self.store.events()[-1][0])
+            return dict(codex_response="本步完成",codex_session_id="cx1")
+        self.codex.dispatch.side_effect=during_dispatch
+        self.bot.tick()
+        self.check("report")
+        self.bot.tick()
+        self.assertIn("保留样式",self.screen.messages[-1])
+        self.assertIn("本步完成",self.screen.messages[-1])
+        self.assertNotIn("不要保留这句",self.screen.messages[-1])
+        self.response("read")
+        self.codex.dispatch.side_effect=None
+        self.bot.tick()
+        prompt=self.codex.dispatch.call_args.args[1]
+        self.assertIn("保留样式",prompt)
+        self.assertNotIn("不要保留这句",prompt)
+
+    def test_claimed_instruction_cannot_be_withdrawn_during_send(self):
+        with self.store.update() as s:
+            enqueue(s,"测试","console")
+            add_instruction(s,"同一条")
+        job=s["job"]
+        claimed=self.store.events()[-1][0]
+        send=self.screen.send
+        def during_send(*args,**kwargs):
+            self.steer("同一条")
+            with self.assertRaisesRegex(ValueError,"no longer pending"):
+                self.store.withdraw_instruction(job,claimed)
+            self.store.withdraw_instruction(job,self.store.events()[-1][0])
+            send(*args,**kwargs)
+        self.screen.send=during_send
+        self.bot.tick()
+        self.check("waiting")
+        self.assertEqual(self.store.read()["instructions"],["同一条"])
+        self.assertNotIn("pending_instructions",self.store.read())
+        self.assertEqual(self.screen.messages[-1].count("同一条"),1)
 
     def test_instruction_during_codex_keeps_receipt_session_and_step(self):
         self.start()
@@ -296,6 +347,25 @@ class LoopTests(unittest.TestCase):
         self.bot.tick()
         self.bot.tick()
         self.check("run")
+        self.assertEqual(len(self.screen.messages),1)
+        self.codex.dispatch.assert_not_called()
+
+    def test_plan_metadata_arrives_before_text_and_checks_wrap_across_nodes(self):
+        with self.store.update() as s:
+            enqueue(s,"继续优化上次没有解决的三个问题","console",workflow={"planning":True})
+        self.bot.tick()
+        s=self.store.read()
+        frame=dict(gcx=s["tag"],action="edit",plan=["压缩页头"],checks=["1440×900 首屏价格可见"])
+        self.screen.turn(s["asked"],json.dumps(frame,ensure_ascii=False))
+        for _ in range(3):
+            self.assertEqual(self.bot.tick(),"Gemini 正在回答")
+        self.check("waiting")
+        complete=json.dumps(dict(frame,text="优化商品列表"),ensure_ascii=False)
+        self.screen.view.update(response=complete.replace("页头","页\r\n头").replace("1440","14\n40"))
+        self.assertEqual(self.bot.tick(),"正在核对新消息")
+        self.assertEqual(self.bot.tick(),"已同步")
+        self.check("approve")
+        self.assertEqual(self.store.read()["plan"],{k:frame[k] for k in ("plan","checks")})
         self.assertEqual(len(self.screen.messages),1)
         self.codex.dispatch.assert_not_called()
 
@@ -620,6 +690,21 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.bot.tick(),"正在核对新消息")
         self.assertEqual(self.bot.tick(),"已同步")
         self.assertEqual(self.store.read()["summary"],"大小 57,833 字节，零报错、零外部请求。\n完成。")
+        self.codex.dispatch.assert_called_once()
+        self.assertEqual(len(self.screen.messages),2)
+
+    def test_closed_json_waits_for_missing_review_field_without_redispatch(self):
+        self.review_in_progress()
+        s=self.store.read()
+        frame=dict(gcx=s["tag"],action="done",remember={"verdict":"passed"})
+        self.screen.view.update(response=json.dumps(frame),queryId="user-query-content-9")
+        for _ in range(3):
+            self.assertEqual(self.bot.tick(),"Gemini 正在回答")
+        self.check("waiting")
+        self.screen.view.update(response=json.dumps(dict(frame,text="验收结论：通过。")))
+        self.assertEqual(self.bot.tick(),"正在核对新消息")
+        self.assertEqual(self.bot.tick(),"已同步")
+        self.check("done")
         self.codex.dispatch.assert_called_once()
         self.assertEqual(len(self.screen.messages),2)
 
@@ -1230,6 +1315,74 @@ class LoopTests(unittest.TestCase):
         self.check("error")
         self.codex.dispatch.assert_called_once()
         self.assertEqual(len(self.screen.messages),2)
+
+    def _stranded_receipt(self):
+        self.start("Build a store",access="task")
+        self.response("edit","Write the new files")
+        self.bot.tick()
+        with patch.object(self.screen,"send",side_effect=adapters.NotSubmitted(
+                "Gemini could not open in the background. Nothing was sent.")):
+            self.assertEqual(self.bot.tick(),"发送待检查")
+        self.screen.view["draft"]=True
+        failed=self.store.read()
+        self.assertTrue(can_submit_report(failed))
+        self.assertFalse(pending_report_draft(failed))
+        self.assertEqual(self.bot.tick(),"Gemini 中有草稿，暂缓发送")
+        with self.store.update() as s:
+            submit_report(s,s["job"],s["tag"])
+        return self.store.read()
+
+    def test_stranded_report_requires_unchanged_receipt_and_reuses_only_on_explicit_submit(self):
+        s=self._stranded_receipt()
+        self.assertIn('"剩余次数":5',s["asked"])
+        self.assertEqual(pending_report_draft(s),s["asked"])
+        for change in (dict(review_only=False),dict(report_after="other"),dict(payload="edited"),
+                       dict(tag="another"),dict(step_limit=6),dict(asked=s["asked"]+" "),
+                       dict(outgoing={"count":1}),dict(image_status="sent"),dict(phase="cancelled"),
+                       dict(pending_instructions=["changed"]),dict(confirm_until=1),dict(payload_source="user")):
+            self.assertFalse(pending_report_draft(dict(s,**change)),change)
+        self.bot=Router(self.store,self.screen,self.codex)
+        self.bot.recover()
+        self.bot.bind(self.screen.view)
+        self.screen.matches_task_draft=Mock(return_value=False)
+        self.screen.send=Mock()
+        self.assertEqual(self.bot.tick(),"Gemini 中有草稿，暂缓发送")
+        self.screen.matches_task_draft.assert_called_once_with(s["chat"],s["last"],s["asked"])
+        self.screen.send.assert_not_called()
+        self.screen.matches_task_draft.return_value=True
+        with patch.dict(self.screen.view,response="wrong turn"), self.assertRaises(RuntimeError):
+            self.bot.tick()
+        self.screen.send.assert_not_called()
+        self.assertEqual(self.bot.tick(),"已提交给 Gemini")
+        self.screen.send.assert_called_once_with(s["chat"],s["last"],s["asked"],model="Neon",reuse_report=True)
+        self.check("waiting")
+        self.screen.view["draft"]=False
+        self.incoming(s["asked"],json.dumps(dict(gcx=s["tag"],action="edit",text="more changes")))
+        self.check("error")
+        self.codex.dispatch.assert_called_once()
+
+    def test_stranded_report_with_uncertain_click_is_only_observed(self):
+        s=self._stranded_receipt()
+        self.screen.matches_task_draft=Mock(return_value=True)
+        self.screen.send=Mock(side_effect=adapters.DeliveryPending(adapters.UNCONFIRMED))
+        self.assertEqual(self.bot.tick(),"正在确认发送")
+        self.assertEqual(self.bot.tick(),"正在确认发送")
+        self.screen.view["draft"]=False
+        self.incoming(s["asked"],json.dumps(dict(gcx=s["tag"],action="done",text="verified")))
+        self.check("done")
+        self.screen.send.assert_called_once()
+        self.codex.dispatch.assert_called_once()
+
+    def test_stranded_report_cancellation_during_native_match_prevents_send(self):
+        s=self._stranded_receipt()
+        def cancel(*args):
+            self.act("cancel",expected=s["job"])
+            return True
+        self.screen.matches_task_draft=cancel
+        self.screen.send=Mock()
+        self.assertEqual(self.bot.tick(),"任务已更新")
+        self.check("cancelled")
+        self.screen.send.assert_not_called()
 
     def test_interrupted_send_offers_read_only_recovery_and_no_second_click(self):
         self.start("check")

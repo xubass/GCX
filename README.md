@@ -4,7 +4,9 @@
 
 ## [下载 GCX 1.0.33 安装包（Windows x64，16.8 MiB）](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe)
 
-直接运行 `GCX-Setup-1.0.33.exe`，首次启动时按提示配置环境。[查看发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.33) · [下载 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe.sha256)
+直接运行 `GCX-Setup-1.0.33.exe`，首次启动时按提示配置环境。
+
+[查看发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.33) · [下载 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe.sha256) · [下载 1.0.33 对应源码（ZIP）](https://github.com/xubass/GCX/archive/refs/tags/v1.0.33.zip)
 
 [安装与登录](docs/getting-started.md) · [对话](docs/chat.md) · [工作任务](docs/work.md) · [数据与隐私](docs/data.md) · [常见问题](docs/troubleshooting.md) · [开发与命令行](docs/development.md)
 
@@ -22,7 +24,7 @@ GCX 把对话、项目文件夹、修改授权和执行记录放在一个窗口�
 | 已安装的 GCX | 打开 **设置 → 版本与更新** 查看运行版本。升级后从托盘退出，再打开 GCX |
 | GitHub 源码 | 按[开发指南](docs/development.md#从源码启动)准备 Python、Pillow 和 WebView2，再运行仓库根目录的 `GCX.cmd` |
 
-> 本指南以 **Windows 安装版 1.0.33** 为准。仓库根目录的 `GCX.exe` 是开发版启动器。当前仓库源码早于此安装版，首次引导、补充指令撤回等功能可能有差异。仅下载源码时请按开发指南配置环境。
+> **Windows 安装版 1.0.33** 对应 [`v1.0.33` 标签下的源码](https://github.com/xubass/GCX/tree/v1.0.33)。仓库根目录的 `GCX.exe` 是开发版启动器，运行前请按[开发指南](docs/development.md#从源码启动)配置环境。
 
 ## 选对模式
 

@@ -112,8 +112,38 @@ class GeminiUsage(unittest.TestCase):
             self.assertEqual(usage.read_gemini(sync=True),dict(status=status))
         self.assertEqual(usage.gemini_limits(["用量限额"]),dict(status="unavailable"))
 
+    @patch("gcx.usage.FileLock")
+    @patch("gcx.usage.build",return_value="test.exe")
+    @patch("gcx.usage.run_json")
+    def test_quota_menu_reuse_and_safe_failure_details(self,run,_,lock):
+        lock.return_value.acquire.return_value=True
+        fields=["用量限额","已使用 22%","每周限额","已使用 5%"]
+        for reused in (True,False):
+            run.return_value=dict(status="panel",reused=reused,restored=True,fields=fields)
+            result=usage.read_gemini(sync=True)
+            self.assertEqual([w["remaining"] for w in result["windows"]],[78,95])
+        for reason in ("settings-menu","return-link","unknown detail"):
+            run.return_value=dict(status="closed",reason=reason,fields=fields)
+            result=usage.read_gemini(sync=True)
+            self.assertEqual(result,dict(status="closed",reason=reason) if reason!="unknown detail" else dict(status="closed"))
+        run.return_value=dict(status="restore",fields=fields)
+        self.assertEqual(usage.read_gemini(sync=True),dict(status="restore"))
+        self.assertTrue(all(json.loads(c.args[1])=={"op":"sync_usage"} for c in run.call_args_list))
+
 
 class Polling(unittest.TestCase):
+    def test_failed_refresh_keeps_cached_quota_but_replaces_previous_reason(self):
+        read=Mock(side_effect=[dict(status="ok",windows=[{"remaining":64}]),
+                               dict(status="closed",reason="return-link"),dict(status="draft")])
+        monitor=usage.UsageMonitor(dict(gemini=read))
+        for expected in ("ok","closed","draft"):
+            monitor.refresh(manual=True)
+            result=self.wait(monitor,"gemini")
+            self.assertEqual(result["status"],expected)
+            self.assertEqual(result["windows"],[{"remaining":64}])
+            self.assertEqual(result.get("reason"),"return-link" if expected=="closed" else None)
+            monitor._started["gemini"]-=4
+
     def wait(self, monitor, name):
         deadline = time.monotonic()+2
         while monitor.snapshot()[name].get("loading"):

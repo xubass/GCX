@@ -21,6 +21,7 @@ def build_shell(*, directory=None, trial=False):
         return ROOT/"native/gcx-host/GCX.exe"
     src = ROOT / "desktop/Shell.cs"
     downloads = ROOT / "desktop/ImageDownload.cs"
+    snapshot = ROOT / "desktop/Snapshot.cs"
     tray = ROOT / "desktop/Tray.cs"
     tray_menu = ROOT / "desktop/TrayMenu.cs"
     links = ROOT / "release/Links.cs"
@@ -29,6 +30,7 @@ def build_shell(*, directory=None, trial=False):
     libs = list(sorted(sdk.glob("*.dll")))
     digest = hashlib.sha256(src.read_bytes())
     digest.update(downloads.read_bytes())
+    digest.update(snapshot.read_bytes())
     digest.update(tray.read_bytes())
     digest.update(tray_menu.read_bytes())
     digest.update(links.read_bytes())
@@ -53,7 +55,7 @@ def build_shell(*, directory=None, trial=False):
         args = [fw/"csc.exe", "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                 "/codepage:65001", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
                 "/r:System.Web.Extensions.dll", *(f"/r:{lib}" for lib in libs if lib.name.startswith("Microsoft.")),
-                f"/win32icon:{icon}", f"/out:{stage/exe.name}", src, downloads, tray, tray_menu, links]
+                f"/win32icon:{icon}", f"/out:{stage/exe.name}", src, downloads, snapshot, tray, tray_menu, links]
         if trial:
             args.append("/define:TRIAL")
         cp = subprocess.run(args, capture_output=True,timeout=45,creationflags=NO_WINDOW)
@@ -106,6 +108,9 @@ def main_loop(console):
         failure = _run_window(console,host,attempt)
         if not failure:
             return
+        if failure == "missing-runtime":
+            from .setup_install import ensure_webview
+            ensure_webview(host, not getattr(console, "start_in_tray", False))
     raise RuntimeError("GCX 窗口初始化失败，任务和设置已保留。请稍后重新打开 GCX。"
                        f"\nWebView2 · {failure}")
 
@@ -135,6 +140,9 @@ def _run_window(console,host,attempt):
             proc.stdin.flush()
 
     def notify(kind,**payload):
+        if kind=="allowUpload":
+            write("!allowUpload "+str(payload["pid"]))
+            return
         if kind=="saveImage":
             write(native_image_message(**payload))
             return
@@ -151,6 +159,7 @@ def _run_window(console,host,attempt):
     # connection so preview ticks do not regroup the entire saved history.
     observer = console.store.connect()
     sidebar_key = None
+    sent_chats = None
     try:
         while proc.poll() is None:
             try:
@@ -172,16 +181,25 @@ def _run_window(console,host,attempt):
                             console.scheduler.set_limit(msg["parallelLimit"])
                         if first_ready and console.automatic:
                             console.automatic = msg.get("autoConnect") is not False
-                            if console.automatic:
+                            # A startup shortcut to a task or an existing queue should
+                            # always go straight to the project, even on a new profile.
+                            state = console.store.read()
+                            if (msg.get("checkSetup") is True and not console.initial_task
+                                    and state["phase"] == "idle" and not state.get("queue")):
+                                console.setup.begin(console)
+                            elif console.automatic:
                                 console.startup()
                     elif msg["cmd"] == "close":
                         if console.can_close():
                             write("!close")
                             break
                         write("!show")
-                        notify("error",message="GCX is finishing a request. Pause the task and wait for the current call to return.")
+                        notify("error",message="GCX is finishing a request. Please wait before trying to exit again.")
                     elif ready:
                         console.handle(msg)
+                        if msg["cmd"]=="storageCommit" and console.storage_change:
+                            write("!close")
+                            break
                 if not ready:
                     # A failed window must never advance the work queue,
                     # connect to Gemini, or touch an outstanding reply.
@@ -196,9 +214,16 @@ def _run_window(console,host,attempt):
                     key = paths, observer.execute("PRAGMA data_version").fetchone()[0]
                     if key!=sidebar_key:
                         threads = console.store.sidebar_threads(paths)
+                        chats = console.store.sidebar_chats()
                         sidebar_key = key
                     view["threads"] = threads
-                    if view != previous:
+                    # A streaming preview can refresh several times per second.
+                    # Send the global title index only on first paint or an actual change.
+                    if previous is None or chats != sent_chats:
+                        notify("state",**view,chatIndex=chats)
+                        sent_chats = chats
+                        previous = view
+                    elif view != previous:
                         notify("state",**view)
                         previous = view
                     if workspace != console.store.path:
@@ -234,6 +259,8 @@ def _run_window(console,host,attempt):
             _window_log(console.home,attempt,proc.pid,"exit "+shutdown[1])
         else:
             details.append(line)
+    if status==76 and not ready and not received.is_set() and attempt==1:
+        return "missing-runtime"
     if (status==_RETRY_STARTUP and diagnostic and not ready and not received.is_set()
             and not reader.is_alive()):
         return diagnostic

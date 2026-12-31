@@ -10,12 +10,17 @@
   <link rel="stylesheet" href="themes.css">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="onboarding.css">
+  <link rel="stylesheet" href="collaboration.css">
   <script src="icons.js" defer></script>
   <script src="i18n.js" defer></script>
   <script src="replies.js" defer></script>
   <script src="history.js" defer></script>
   <script src="usage.js" defer></script>
   <script src="settings.js" defer></script>
+  <script src="onboarding.js" defer></script>
+  <script src="collaboration.js" defer></script>
+  <script src="chats.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -37,6 +42,13 @@
       <button class="icon" data-do="browse" title="Open project folder" aria-label="Open project folder"><i data-icon="plus"></i></button>
     </div>
     <nav id="projects" aria-label="Projects and recent tasks"></nav>
+    <div class="section-heading">
+      <button id="toggleChats" aria-controls="chats" aria-expanded="true">Chats<i data-icon="chevron-down"></i></button>
+      <div class="grow"></div>
+      <button class="icon" id="chatView" popovertarget="chatOptions" title="Chat display options" aria-label="Chat display options"><i data-icon="settings-2"></i></button>
+      <button class="icon" id="newChat" title="New chat" aria-label="New chat"><i data-icon="plus"></i></button>
+    </div>
+    <nav id="chats" aria-label="Gemini chat history"></nav>
     <div class="rail-base">
       <button class="nav" data-do="services" id="serviceLink"><i data-icon="link-2"></i>Gemini<span id="connectionState"><span id="connectionDot" class="dot"></span><span id="connectionLabel"></span></span></button>
       <button class="nav" data-do="settings"><i data-icon="settings"></i>Settings</button>
@@ -73,8 +85,10 @@
         <div id="actionBar" role="status" hidden></div>
         <div id="upNext" hidden></div>
         <div id="composer">
+          <div id="visualDraft" hidden></div>
           <div class="input-row">
             <textarea spellcheck="false" aria-label="Task description" id="entry" rows="2" maxlength="2800" placeholder="Describe a task for Gemini and Codex…"></textarea>
+            <button class="icon" id="attachments" aria-haspopup="dialog" title="Reference images and local checks" aria-label="Reference images and local checks"><i data-icon="image"></i></button>
             <button class="icon" data-do="expand" id="growEntry" title="Expand editor" aria-label="Expand editor"><i data-icon="maximize-2"></i></button>
           </div>
           <div class="tools">
@@ -96,7 +110,6 @@
             <button class="tool" id="strategyChoice" aria-label="Execution strategy" data-do="strategies" aria-haspopup="dialog"><span id="strategyLabel"></span><i data-icon="chevron-down"></i></button>
             <button class="tool" id="rights" aria-label="Task permissions" data-do="permissions" aria-haspopup="dialog"><i data-icon="shield-check"></i><span id="accessLabel"></span><i data-icon="chevron-down"></i></button>
             <div class="send-controls">
-              <button id="pause" class="icon" data-do="pause" hidden></button>
               <button id="cancel" class="icon" data-do="cancel" title="Stop task" aria-label="Stop task" hidden><i data-icon="square"></i></button>
               <button id="send" aria-label="Submit task" data-do="send" disabled><i data-icon="arrow-up"></i></button>
             </div>
@@ -104,8 +117,8 @@
         </div>
         <div id="workSend" hidden>
           <span id="workHint" role="status"></span>
+          <button id="stopDraft" data-do="cancel" hidden>Stop task</button>
           <button id="queueTask" data-do="queueTask">Add to queue</button>
-          <button id="steerTask" data-do="steerTask">Add instruction<kbd></kbd></button>
         </div>
         <div id="footnote" hidden></div>
         <div id="prompts" aria-label="Starter prompts">
@@ -122,6 +135,8 @@
 <div class="model-popover" id="codexModels" popover="auto" role="dialog" aria-label="Codex execution model"></div>
 <div class="rail-menu" id="projectOptions" popover="auto" role="group" aria-label="Project display options"></div>
 <div class="rail-menu" id="projectDetails" popover="auto" role="group" aria-label="Project details"></div>
+<div class="rail-menu" id="chatOptions" popover="auto" role="group" aria-label="Chat display options"></div>
+<div class="rail-menu" id="chatDetails" popover="auto" role="group" aria-label="Chat options"></div>
 <div id="usagePanel" popover="auto" role="dialog" aria-labelledby="usageTitle">
   <div class="usage-head">
     <strong id="usageTitle">Remaining quota</strong>

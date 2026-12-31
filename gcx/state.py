@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from contextlib import contextmanager, closing
 from datetime import datetime
 from pathlib import Path
@@ -12,16 +13,18 @@ from urllib.parse import urlsplit
 
 from .adapters import DATA, DEFAULT_MODEL, FirstTurn, check_model
 from .execution import options
+from . import knowledge, memory_upgrade
 from .reports import STATUS, is_progress, prepare_report
 
 LABELS = {
     "idle": "等待任务", "queued": "待发给 Gemini", "sending": "正在发送", "waiting": "Gemini 思考中",
     "approve": "待确认写入", "run": "等待 Codex", "running": "Codex 执行中", "report": "待回传",
     "question": "等你补充", "held": "需人工摘要", "done": "已完成", "cancelled": "已取消",
-    "error": "需要检查",
+    "error": "需要检查", "visual": "待提交文字回执",  # Unconfirmed receipts from earlier versions.
 }
 FINAL = {"idle", "done", "cancelled", "error"}
 STEERABLE = {"queued", "sending", "waiting", "approve", "run", "running", "report"}
+WITHDRAW_SECONDS = 5
 SOURCES = {"console": "控制台", "antigravity": "Antigravity", "gemini": "Gemini", "cli": "命令行"}
 PERMISSIONS = ("read", "ask", "task")
 HISTORY_PAGE = 200
@@ -63,6 +66,19 @@ def empty():
                 session="", last="", chat="", title="", detail="", updated="", summary="")
 
 
+def _idle_project(s):
+    # Keep the project binding and cursor so a deleted turn cannot be picked
+    # up again. Never promote an old task or advance a paused queue.
+    idle = empty()
+    for field in ("chat","last","title","link","task_mode","display_path","opened_at",
+                  "preferred_model","preferred_execution","gemini_model","queue","preferred_mode","chat_model",
+                  "autoplan","use_memory","notes","suggestions","notebook_version",
+                  "auto_notes","context_version","issue_counter",*knowledge.WORK_HISTORY):
+        if field in s:
+            idle[field] = s[field]
+    return idle
+
+
 def log(s, author, message):
     s.setdefault("_events", []).append((stamp(), s["job"], author, str(message)[:4000]))
     s["detail"] = str(message)[:2000]
@@ -76,7 +92,7 @@ def clean(text):
     return text
 
 
-def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=None):
+def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=None, workflow=None):
     check_model(model)
     execution = options(execution)
     text = clean(text)
@@ -84,14 +100,28 @@ def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=Non
         raise ValueError("无效的任务权限，请重新选择。")
     if s["phase"] not in FINAL:
         raise ValueError("当前项目有未结束的任务。请先继续或取消。")
+    knowledge.migrate(s)
     for key in ("payload", "payload_source", "request", "tag", "asked", "deadline", "mode", "approval",
                 "show_status", "cancel_after", "hold_reason", "step_limit", "confirm_until", "rechecking",
                 "codex_started", "codex_model", "suggested_effort","requested_codex", "queue_paused", "review_id",
                 "reply_guard", "reply_limit", "reply_verify_until", "report_after", "review_only",
-                "instructions", "pending_instructions"):
+                "instructions", "pending_instructions", "instruction_after", "plan", "plan_missing", "planning", "remember",
+                *knowledge.TASK_CONTEXT,
+                "visual", "visual_target", "outgoing", "review_images", "image_status", "visual_note"):
         s.pop(key, None)
     s.update(job=secrets.token_hex(5), source=source, phase="queued", goal=text, step=0, session="",
              paused=False, summary="", payload=text, permission=access, gemini_model=model, execution=execution)
+    workflow = workflow or {}
+    s["planning"] = workflow.get("planning", s.get("autoplan", False)) and execution["strategy"] != "fast"
+    # The project owns this policy. Honor a previously queued explicit opt-out.
+    s["remember"] = s.get("use_memory", True) and workflow.get("memory", True)
+    if s["remember"]:
+        knowledge.prepare(s, text)
+    if source == "console" and workflow.get("references"):
+        s["outgoing"] = workflow["references"]
+    if source == "console" and workflow.get("visual") and access != "read":
+        s["visual"] = True
+        s["visual_target"] = workflow.get("visual_target", "auto")
     log(s, SOURCES[source], text)
     s["task_started"] = s["_events"][-1][0]
     if access=="task":
@@ -100,7 +130,7 @@ def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=Non
         log(s, "系统", "本次任务只读，禁止修改文件。")
 
 
-def queue_followup(s, text, access="ask", model=DEFAULT_MODEL, execution=None):
+def queue_followup(s, text, access="ask", model=DEFAULT_MODEL, execution=None, workflow=None):
     check_model(model)
     """Keep future console requests local and separate from the current model turn."""
     if access not in PERMISSIONS:
@@ -108,12 +138,14 @@ def queue_followup(s, text, access="ask", model=DEFAULT_MODEL, execution=None):
     text = clean(text)
     # A queue click can arrive just after a paused turn completed.
     if not s.get("queue") and s["phase"] in FINAL and not s.get("queue_paused"):
-        enqueue(s,text,"console",access=access,model=model,execution=execution)
+        enqueue(s,text,"console",access=access,model=model,execution=execution,workflow=workflow)
         return
     if not s.get("queue"):
         s["queue_after"] = s["job"]
     # Store.update compares a shallow snapshot. Replace the list on every edit.
     item = dict(id=secrets.token_hex(8),text=text,permission=access,model=model,execution=options(execution))
+    if workflow:
+        item["workflow"] = workflow
     s["queue"] = [*s.get("queue",[]),item]
 
 
@@ -132,7 +164,7 @@ def start_next(s, *, confirmed=None):
         raise ValueError("This task changed. Check its current state before continuing.")
     s["queue"] = s["queue"][1:]
     enqueue(s,item["text"],"console",access=item["permission"],model=item.get("model",DEFAULT_MODEL),
-            execution=item.get("execution"))
+            execution=item.get("execution"), workflow=item.get("workflow"))
     if s["queue"]:
         s["queue_after"] = s["job"]
     else:
@@ -146,7 +178,7 @@ def can_steer(s):
 
 def replan(s):
     """Discard an unstarted action. Keep the task, step budget and any checked report."""
-    for key in ("request", "approval", "mode", "suggested_effort"):
+    for key in ("request", "approval", "mode", "suggested_effort", "plan", "plan_missing"):
         s.pop(key, None)
     # This is a continuation of a verified conversation. Unlike an initial
     # queued task it cannot be rebound to a different chat on reconnect.
@@ -165,6 +197,32 @@ def add_instruction(s, text):
         replan(s)
     # Do not reset the running step's elapsed time or overwrite its diagnostics.
     s.setdefault("_events", []).append((stamp(), s["job"], "用户指令", text))
+
+
+def holding_instructions(s):
+    # Only defer the next outgoing request, never an in-flight step or its reply.
+    # A backwards clock adjustment must not strand the task.
+    return (s["phase"] in {"queued", "report"} and bool(s.get("pending_instructions"))
+            and 0 < s.get("instruction_after", 0) - time.time() <= WITHDRAW_SECONDS)
+
+
+def pending_instruction_ids(s, rows):
+    """The router claims the whole pending batch. Only the latest unwithdrawn
+    instruction events can belong to it, even when the same text occurs twice.
+    """
+    pending = s.get("pending_instructions")
+    if not pending or s["phase"] in FINAL or s.get("cancel_after"):
+        return []
+    ids = []
+    for row in reversed(rows):
+        if row[2] != s["job"] or row[3] != "用户指令":
+            continue
+        if row[4] != pending[-1-len(ids)]:
+            return []
+        ids.append(row[0])
+        if len(ids) == len(pending):
+            break
+    return ids[::-1]
 
 
 def control(s, cmd, text="", expected=None):
@@ -209,6 +267,7 @@ def control(s, cmd, text="", expected=None):
             if reason:
                 raise ValueError(reason)
             s.pop("hold_reason", None)
+            knowledge.stage(s,answer)
         s.update(phase="report", payload=answer,
                  payload_source="manual" if phase == "held" else "user")
         log(s, "人工摘要" if phase == "held" else "用户补充", answer)
@@ -217,10 +276,14 @@ def control(s, cmd, text="", expected=None):
 
 
 def stop(s):
+    s.pop("outgoing", None)
+    s.pop("review_images", None)
     s.pop("pending_instructions", None)
+    s.pop("instruction_after", None)
     s.pop("confirm_until",None)
     s.pop("rechecking",None)
     s.update(phase="cancelled", paused=False, cancel_after=False)
+    knowledge.release(s)
     log(s, "系统", "已取消。已经执行的操作会保留。")
 
 
@@ -248,6 +311,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS execution_outputs(
                 event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
                 files TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS visual_batches(
+                workspace TEXT NOT NULL, batch TEXT NOT NULL, position INTEGER NOT NULL, content BLOB NOT NULL,
+                PRIMARY KEY(workspace,batch,position));
             CREATE TABLE IF NOT EXISTS chats(
                 workspace TEXT, job TEXT, url TEXT UNIQUE, last TEXT DEFAULT '',
                 pending INTEGER DEFAULT 0, PRIMARY KEY(workspace,job));
@@ -283,9 +349,19 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             s = self.load(db)
             original = s.copy()
+            memory_upgrade.upgrade(self,db,s)
             yield s
             events = s.pop("_events", [])
             outputs = s.pop("_outputs", [])
+            batch = s.pop("_batch", None)
+            if batch:
+                token, pictures = batch
+                db.executemany("INSERT INTO visual_batches VALUES(?,?,?,?)",
+                               ((self.key,token,i,data) for i,data in enumerate(pictures)))
+            expired = self._batches(original) - self._batches(s)
+            if expired:
+                db.executemany("DELETE FROM visual_batches WHERE workspace=? AND batch=?",
+                               ((self.key,token) for token in expired))
             if s != original or events:
                 if s.get("phase") != original.get("phase"):
                     s["updated"] = stamp()
@@ -309,6 +385,21 @@ class Store:
                         db.execute("INSERT INTO execution_outputs VALUES(?,?)",
                                    (row.lastrowid,json.dumps(outputs,ensure_ascii=False)))
             db.commit()
+
+    @staticmethod
+    def _batches(s):
+        groups = [s.get("outgoing"), s.get("review_images")]
+        groups.extend(item.get("workflow", {}).get("references") for item in s.get("queue", []))
+        return {g["batch"] for g in groups if g}
+
+    def pictures(self, group):
+        with closing(self.connect()) as db:
+            rows = dict(db.execute("SELECT position,content FROM visual_batches WHERE workspace=? AND batch=?",
+                                   (self.key, group["batch"])))
+        try:
+            return [rows[i] for i in group["positions"]]
+        except KeyError:
+            raise ValueError("The preview changed. Reopen the image and try again.") from None
 
     def known_chat_turn(self, url, last):
         """Only leave drafts on a known, idle GCX conversation at its saved turn."""
@@ -455,6 +546,32 @@ class Store:
         with closing(self.connect()) as db:
             return self.load(db)
 
+    def withdraw_instruction(self, job, event_id):
+        # Serialize with the router's claim, before the desktop send starts.
+        # Keep the event ID occupied so a delayed second click cannot match a
+        # later instruction with identical text. Never restore an old approval.
+        with closing(self.connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            s = self.load(db)
+            if not job or s["job"] != job or type(event_id) is not int:
+                raise ValueError("This task changed. Check its current state before continuing.")
+            pending = s.get("pending_instructions", [])
+            rows = db.execute("""SELECT id,at,job,author,message FROM events
+                WHERE workspace=? AND job=? AND author='用户指令' ORDER BY id DESC LIMIT ?""",
+                (self.key, job, len(pending))).fetchall()
+            ids = pending_instruction_ids(s, rows[::-1])
+            if len(ids) != len(pending) or event_id not in ids:
+                raise ValueError("This instruction is no longer pending and cannot be withdrawn.")
+            text = pending.pop(ids.index(event_id))
+            if not pending:
+                s.pop("pending_instructions")
+                s.pop("instruction_after", None)
+            db.execute("UPDATE events SET author='系统', message='已撤回补充指令。' WHERE workspace=? AND job=? AND id=?",
+                       (self.key, job, event_id))
+            db.execute("UPDATE projects SET data=? WHERE workspace=?", (json.dumps(s, ensure_ascii=False), self.key))
+            db.commit()
+        return text
+
     def delete_thread(self, workspace, job, latest):
         """Remove only the confirmed revision of one local conversation."""
         changed = "This conversation changed. Review it before deleting."
@@ -472,21 +589,50 @@ class Store:
                           (key,job)).fetchone():
                 raise ValueError("Finish or stop this task before deleting the conversation.")
             s = json.loads(row[0])
+            knowledge.migrate(s)
+            if knowledge.remove_job(s,job):
+                db.execute("UPDATE projects SET data=? WHERE workspace=?", (json.dumps(s,ensure_ascii=False),key))
             if s["job"]==job:
                 if s["phase"] not in FINAL or queue_ready(s):
                     raise ValueError("Finish or stop this task before deleting the conversation.")
-                # Keep the binding and cursor so a deleted turn cannot be picked
-                # up again. Do not promote an old task or advance a paused queue.
-                idle = empty()
-                for field in ("chat","last","title","link","task_mode","display_path","opened_at",
-                              "preferred_model","preferred_execution","gemini_model","queue","preferred_mode","chat_model"):
-                    if field in s:
-                        idle[field] = s[field]
+                idle = _idle_project(s)
                 db.execute("UPDATE projects SET data=? WHERE workspace=?",
                            (json.dumps(idle,ensure_ascii=False),key))
+                for token in self._batches(s) - self._batches(idle):
+                    db.execute("DELETE FROM visual_batches WHERE workspace=? AND batch=?", (key,token))
             # Foreign keys also remove the corresponding model and output metadata.
             db.execute("DELETE FROM events WHERE workspace=? AND job=?", (key,job))
             db.execute("DELETE FROM chats WHERE workspace=? AND job=?", (key,job))
+            db.commit()
+
+    def clear_project_history(self, workspace, count, latest_job, latest):
+        """Clear the confirmed sidebar history atomically, keeping project memory."""
+        changed = "Project history changed. Review the chat count and try again."
+        if (type(count) is not int or count < 1 or type(latest) is not int
+                or not isinstance(latest_job,str) or not latest_job):
+            raise ValueError(changed)
+        key = os.path.normcase(workspace)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data FROM projects WHERE workspace=?", (key,)).fetchone()
+            # Match the full sidebar scope, even when the webview only loaded one
+            # page. The job also matters because SQLite can reuse a deleted id.
+            newest = db.execute("""SELECT job,id FROM events WHERE workspace=? AND job!=''
+                                   ORDER BY id DESC LIMIT 1""", (key,)).fetchone()
+            total = db.execute("SELECT count(DISTINCT job) FROM events WHERE workspace=? AND job!=''",
+                               (key,)).fetchone()[0]
+            if not row or newest!=(latest_job,latest) or total!=count:
+                raise ValueError(changed)
+            s = json.loads(row[0])
+            if (s["phase"] not in FINAL or s.get("queue") or
+                    db.execute("SELECT 1 FROM chats WHERE workspace=? AND pending=1", (key,)).fetchone()):
+                raise ValueError("Finish or stop active chats and tasks and empty the queue before clearing history.")
+            # No per-job memory removal here. Shared summaries outlive the transcript.
+            db.execute("UPDATE projects SET data=? WHERE workspace=?",
+                       (json.dumps(_idle_project(s),ensure_ascii=False),key))
+            db.execute("DELETE FROM visual_batches WHERE workspace=?", (key,))
+            db.execute("DELETE FROM events WHERE workspace=? AND job!=''", (key,))
+            db.execute("DELETE FROM chats WHERE workspace=?", (key,))
             db.commit()
 
     def output_snapshots(self, job):
@@ -556,6 +702,32 @@ class Store:
                 json_extract(data,'$.opened_at') DESC, rowid DESC LIMIT ?
             """, (self.key, limit)).fetchall()
 
+    def sidebar_chats(self):
+        """Index ordinary Gemini chats independently of the recent-project and event limits."""
+        # Both lookups use by_thread. Do not load replies, Gemini URLs, attachments
+        # or work context into the cross-project list.
+        with closing(self.connect()) as db:
+            rows = db.execute("""
+                SELECT COALESCE(json_extract(p.data,'$.display_path'),p.workspace),
+                       c.job,c.pending,first.id,last.id,last.at,
+                       CASE WHEN first.author='控制台' THEN substr(first.message,1,80) ELSE '' END
+                FROM chats c JOIN projects p ON p.workspace=c.workspace
+                JOIN events first ON first.id=(SELECT min(id) FROM events
+                    WHERE workspace=c.workspace AND job=c.job)
+                JOIN events last ON last.id=(SELECT max(id) FROM events
+                    WHERE workspace=c.workspace AND job=c.job)
+                WHERE c.job GLOB 'chat-*' ORDER BY last.id DESC""")
+            return [dict(path=path,job=job,pending=bool(pending),first=first,latest=latest,at=at,
+                         title=" ".join(title.split())) for path,job,pending,first,latest,at,title in rows]
+
+    def has_chat(self, workspace, job):
+        """Only a saved chat may navigate outside the recent projects list."""
+        if not isinstance(job,str) or not job.startswith("chat-"):
+            return False
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM chats WHERE workspace=? AND job=?",
+                              (os.path.normcase(workspace),job)).fetchone() is not None
+
     def sidebar_threads(self, paths):
         """Only short task titles for the rail. Never use a reply or report as a title."""
         keys = {os.path.normcase(path):path for path in paths}
@@ -574,18 +746,22 @@ class Store:
                     GROUP BY workspace,job
                 ), ranked AS (
                     SELECT *, count(*) OVER (PARTITION BY workspace) AS total,
-                        row_number() OVER (PARTITION BY workspace ORDER BY last_id DESC) AS position
+                        sum(job NOT GLOB 'chat-*') OVER (PARTITION BY workspace) AS tasks,
+                        row_number() OVER (PARTITION BY workspace,job GLOB 'chat-*' ORDER BY last_id DESC) AS position
                     FROM jobs
                 )
-                SELECT r.workspace,r.job,r.total,r.last_id,
+                SELECT r.workspace,r.job,r.total,r.tasks,r.last_id,
                        CASE WHEN e.author IN ({sources}) THEN substr(e.message,1,80) ELSE '' END
                 FROM ranked r JOIN events e ON e.id=r.first_id
-                WHERE r.position<=3 ORDER BY r.last_id DESC
+                WHERE r.position=1 OR (r.position<=3 AND r.job NOT GLOB 'chat-*') ORDER BY r.last_id DESC
             """, (*keys,*authors)).fetchall()
         result = {}
-        for key,job,count,latest,title in rows:
-            info = result.setdefault(keys[key], dict(count=count,items=[]))
-            info["items"].append(dict(job=job,latest=latest,title=" ".join(title.split())))
+        for key,job,count,tasks,latest,title in rows:
+            # The project-wide clear confirmation still covers both kinds of history.
+            info = result.setdefault(keys[key], dict(count=count,workCount=tasks,items=[],
+                                                      newest=dict(job=job,latest=latest)))
+            if not job.startswith("chat-"):
+                info["items"].append(dict(job=job,latest=latest,title=" ".join(title.split())))
         return result
 
     def link(self, message):

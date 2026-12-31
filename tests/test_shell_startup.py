@@ -60,6 +60,31 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(self.console.scheduler.limit, 3 if value=="auto" else value)
             self.assertEqual(self.console.scheduler.tuner is not None, value=="auto")
 
+    def test_new_profile_checks_environment_only_on_first_ready(self):
+        self.console.setup.begin=Mock()
+        msg=json.dumps(dict(cmd="ready",checkSetup=True,autoConnect=False))+"\n"
+        self.spawn.return_value=host(41,0,msg+msg,"")
+        main_loop(self.console)
+        self.console.setup.begin.assert_called_once_with(self.console)
+        self.console.startup.assert_not_called()
+        self.assertFalse(self.console.automatic)
+
+    def test_no_setup_interruption_for_a_live_task(self):
+        with self.console.store.update() as state:
+            enqueue(state,"queued task","console")
+        self.console.setup.begin=Mock()
+        self.spawn.return_value=host(42,0,'{"cmd":"ready","checkSetup":true}\n',"")
+        main_loop(self.console)
+        self.console.setup.begin.assert_not_called()
+        self.console.startup.assert_called_once_with()
+
+    @patch("gcx.setup_install.ensure_webview")
+    def test_missing_runtime_repairs_once_before_handshake(self,ensure):
+        self.spawn.side_effect=[host(43,76,"",""),host(44,0,READY,"")]
+        main_loop(self.console)
+        ensure.assert_called_once_with("GCX.exe",True)
+        self.console.startup.assert_called_once_with()
+
     def test_exit_while_busy_restores_window_and_warns(self):
         self.console.can_close = Mock(return_value=False)
         window = host(18, 0, READY+'{"cmd":"close"}\n', "")
@@ -69,6 +94,15 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("!show") for line in lines))
         self.assertTrue(any("finishing a request" in line for line in lines))
         self.assertFalse(any(line.startswith("!close") for line in lines))
+
+    def test_upload_permission_uses_private_pipe_only(self):
+        window = host(19, 0, READY+'{"cmd":"allowUpload","pid":456}\n', "")
+        self.spawn.return_value = window
+        self.console.startup.side_effect = lambda: self.console.emit("allowUpload",pid=123)
+        main_loop(self.console)
+        lines = [c.args[0] for c in window.stdin.write.call_args_list]
+        self.assertEqual([line for line in lines if line.startswith("!allowUpload")],["!allowUpload 123\n"])
+        self.assertFalse(any('"type":"allowUpload"' in line for line in lines))
 
     def test_only_window_restarts_and_second_ready_cannot_restart_gemini(self):
         with self.console.store.update() as s:

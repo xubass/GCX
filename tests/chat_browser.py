@@ -47,6 +47,7 @@ def exercise(browser,locale,width,height):
                     app.handle(msg)
             view=app.snapshot()
             view["threads"]=app.store.sidebar_threads(p["path"] for p in view["projects"])
+            view["chatIndex"]=app.store.sidebar_chats()
             app.emit("state",**view)
             assert not errors,errors
             return commands

@@ -11,6 +11,8 @@ import stat
 # Previews travel once over the private controller pipe, never in task state or model input.
 MAX_BYTES = 16 * 1024 * 1024
 MAX_IMAGES = 6
+READ = re.compile(r"第 \d+ 步已交给 /cx · read")
+WRITE = re.compile(r"第 \d+ 步已交给 /cx · workspace-write")
 EXT = r"\.(?:png|jpe?g|gif|webp)"
 REFERENCE = re.compile(
     rf'''(?:[`"'<“‘]|\]\()(?P<quoted>[^`"'<>“”‘’\r\n]{{1,512}}?{EXT})(?=[`"'>”’)])'''
@@ -20,10 +22,27 @@ LABEL = re.compile(rf"^(?:[-*]\s*)?(?:保存路径|相对路径|输出路径|文
                    re.I | re.M)
 
 
+def result_rows(rows, job):
+    """Keep inventory from a read step out of a subsequent write's results."""
+    rows = [row for row in rows if row[2]==job]
+    mixed = any(who=="系统" and WRITE.fullmatch(text) for _,_,_,who,text in rows)
+    reading = False
+    for row in rows:
+        who, text = row[3:5]
+        if mixed and who=="系统":
+            if READ.fullmatch(text):
+                reading = True
+            elif WRITE.fullmatch(text):
+                reading = False
+        if reading and who in ("Codex","人工摘要"):
+            continue
+        yield row
+
+
 def references(rows, job):
     seen = set()
-    for _, _, task, author, message in rows:
-        if job != task or author not in {"Codex", "Gemini · 结论"}:
+    for _, _, _, author, message in result_rows(rows,job):
+        if author not in {"Codex", "Gemini · 结论"}:
             continue
         for pattern in (LABEL, REFERENCE):
             for match in pattern.finditer(message):

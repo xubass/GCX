@@ -1,11 +1,13 @@
 """Exercise UI actions against disposable local state, with no external model calls."""
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -67,6 +69,61 @@ class ConsoleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.action("steer",job=after["job"],text="Wrong")
         self.assertEqual(self.app.snapshot()["pendingInstructions"],0)
+
+    def test_withdraw_targets_one_pending_event_and_preserves_the_job_and_queue(self):
+        self.action("submit",text="当前任务",permission="read")
+        self.action("queue",text="下一项",permission="task")
+        with self.app.store.update() as s:
+            s.update(phase="running",step=1,session="cx-1")
+        for text in ("保留标题","只改图标","保留标题"):
+            self.action("steer",text=text)
+        before=self.app.snapshot()
+        first,middle,last=before["pendingInstructionIds"]
+        self.assertEqual([e["id"] for e in before["events"] if e["kind"]=="Task instruction"],
+                         [first,middle,last])
+        for args in (dict(job="other"),dict(path="elsewhere"),dict(id=before["events"][0]["id"]),
+                     dict(id=True),dict(id=str(first))):
+            with self.assertRaises(ValueError):
+                self.action("withdrawInstruction",**{"id":first,**args})
+        self.action("setMode",mode="chat")
+        with self.assertRaises(ValueError):
+            self.action("withdrawInstruction",id=first)
+        self.action("setMode",mode="work")
+        self.action("withdrawInstruction",id=first)
+        after=self.app.snapshot()
+        self.assertEqual(after["pendingInstructionIds"],[middle,last])
+        self.assertEqual(after["pendingInstructions"],2)
+        self.assertEqual(self.app.store.read()["pending_instructions"],["只改图标","保留标题"])
+        self.assertIn(("instructionWithdrawn",dict(path=before["path"],job=before["job"],id=first,text="保留标题")),self.notices)
+        for key in ("goal","phase","phaseSince","taskSince","step","session","queue","permission"):
+            self.assertEqual(before[key],after[key],key)
+        self.action("withdrawInstruction",id=last)
+        self.action("steer",text="保留标题")
+        with self.assertRaises(ValueError):
+            self.action("withdrawInstruction",id=last)
+        self.assertEqual(self.app.store.read()["pending_instructions"],["只改图标","保留标题"])
+        self.action("cancel")
+        self.assertEqual(self.app.snapshot()["pendingInstructionIds"],[])
+        with self.assertRaises(ValueError):
+            self.action("withdrawInstruction",id=middle)
+
+    def test_withdrawal_does_not_grant_a_discarded_edit_or_change_the_timer(self):
+        self.action("submit",text="写入前确认",permission="ask")
+        with self.app.store.update() as s:
+            s.update(phase="approve",tag="old",request="原申请",mode="workspace-write")
+        self.action("steer",text="已批准本轮工作区写入。")
+        snapshot=self.app.snapshot()
+        event=snapshot["events"][-1]
+        self.assertEqual((event["role"],event["kind"]),("user","Task instruction"))
+        self.assertEqual(snapshot["pendingInstructionIds"],[event["id"]])
+        self.action("withdrawInstruction",id=event["id"],phase="approve")
+        after=self.app.snapshot()
+        self.assertEqual(after["phase"],"report")
+        self.assertEqual(after["taskSince"],snapshot["taskSince"])
+        self.assertFalse(after["pendingInstructionIds"])
+        self.assertNotIn("approval",self.app.store.read())
+        with self.assertRaises(ValueError):
+            self.action("approve",tag="old",phase="approve")
 
     def test_steer_never_replies_approves_or_resumes_stopping_work(self):
         self.action("submit",text="Task")
@@ -227,6 +284,66 @@ class ConsoleTests(unittest.TestCase):
         task=self.app.store.sidebar_threads([str(self.work)])[str(self.work)]["items"][0]
         self.assertEqual(task["title"],"")
 
+    def test_gemini_index_keeps_one_title_per_conversation_and_separates_work(self):
+        store=self.app.store
+        for i in range(5):
+            with store.update() as state:
+                enqueue(state,f"work {i}","console")
+                state["phase"]="done"
+        for i in range(4):
+            job,_,_=store.begin_chat("",f"first\nquestion {i}")
+            store.finish_chat(job,(f"https://gemini.google.com/app/private{i}","one","private answer"))
+        self.assertEqual(store.begin_chat(job,"private follow-up")[2],"one")
+        chats=store.sidebar_chats()
+        self.assertEqual([c["title"] for c in chats],[f"first question {i}" for i in reversed(range(4))])
+        self.assertTrue(chats[0]["pending"])
+        self.assertNotIn("private",str(chats))
+        self.assertNotIn("work 4",str(chats))
+        store.finish_chat(job,("https://gemini.google.com/app/private3","two","another reply"))
+        self.assertFalse(store.sidebar_chats()[0]["pending"])
+        card=store.sidebar_threads([store.path])[store.path]
+        self.assertEqual([row["title"] for row in card["items"]],["work 4","work 3","work 2"])
+        self.assertEqual((card["count"],card["workCount"],card["newest"]["job"]),(9,5,job))
+        self.action("deleteThread",target=store.path,thread=job,latest=card["newest"]["latest"])
+        self.assertEqual(len(store.sidebar_chats()),3)
+        self.assertEqual(store.sidebar_threads([store.path])[store.path]["workCount"],5)
+
+    def test_chat_beyond_recent_projects_and_events_reopens_only_its_own_history(self):
+        other=Store(self.root,self.app.home)
+        with other.update() as state:
+            state.update(display_path=other.path,opened_at="2000")
+        chat,_,_=other.begin_chat("","first question")
+        other.finish_chat(chat,("https://gemini.google.com/app/original","saved","first answer"))
+        with other.update() as state:
+            state.update(job=chat,phase="done")
+            for i in range(201):
+                log(state,"Gemini · 对话",f"earlier {i}")
+            enqueue(state,"other work","console")
+            for i in range(222):
+                log(state,"系统",f"later {i}")
+            state["phase"]="done"
+        for i in range(24):
+            folder=self.root/str(i)
+            folder.mkdir()
+            with Store(folder,self.app.home).update() as state:
+                state.update(display_path=str(folder),opened_at="2026")
+        self.assertNotIn(other.path,[p["path"] for p in self.app.snapshot()["projects"]])
+        self.assertEqual(self.app.store.sidebar_chats()[0]["path"],other.path)
+        with self.assertRaises(ValueError):
+            self.action("project",target=other.path,thread="chat-wrong",mode="chat")
+        self.action("project",target=other.path,thread=chat,mode="chat")
+        self.assertEqual(self.app.store.chat_target(chat),("https://gemini.google.com/app/original","saved"))
+        before=self.app.snapshot()
+        self.assertEqual(len([r for r in before["events"] if r["job"]==chat]),200)
+        with self.assertRaises(ValueError):
+            self.action("loadChatHistory",thread=before["job"])
+        self.action("loadChatHistory",thread=chat)
+        after=self.app.snapshot()
+        self.assertEqual(after["historyBefore"],before["historyBefore"])
+        self.assertEqual(after["events"][0]["text"],"first question")
+        self.assertEqual(len(after["events"]),403)
+        self.assertEqual(len({e["id"] for e in after["events"]}),403)
+
     def test_history_is_paged_per_project_and_survives_arriving_events(self):
         self.action("submit",text="original request")
         with self.app.store.update() as state:
@@ -360,6 +477,123 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(self.app.snapshot()["queueReady"])
         self.action("startNext",id=store.read()["queue"][0]["id"])
         self.assertEqual(store.read()["goal"],"queued")
+
+    def history_request(self,store):
+        card=store.sidebar_threads([store.path])[store.path]
+        newest=card["newest"]
+        return dict(target=store.path,count=card["count"],latestJob=newest["job"],latest=newest["latest"])
+
+    def test_clear_history_covers_unloaded_conversations_and_retains_project_memory(self):
+        store=self.app.store
+        file=self.work/"index.html"
+        file.write_text("keep me")
+        chat,_,_=store.begin_chat("","old chat")
+        event=store.finish_chat(chat,("https://gemini.google.com/app/photo","image","old reply",[("png",b"image")]),
+                                trace=[["queued",0]])
+        with closing(store.connect()) as db:
+            db.execute("INSERT INTO chat_layouts VALUES(?,?)",(event,"formatted reply"))
+        with store.update() as s:
+            for i in range(5):
+                enqueue(s,f"completed {i}","console")
+                s["phase"]="done"
+            for i in range(201):
+                log(s,"系统",str(i))
+            s.update(chat="https://gemini.google.com/app/project",last="cursor",task_mode=True,
+                     preferred_mode="work",session="old session",summary="old response",asked="old request",
+                     notebook_version=7,auto_notes={"progress":dict(job=s["job"],source="review",text="已完成首页",at="t")},
+                     codex_model={"name":"test","effort":"low"},_outputs=[["index.html","add",[1,2,3,4]]],
+                     _batch=("old",[b"image"]))
+            log(s,"Codex","report")
+        before=store.read()
+        request=self.history_request(store)
+        self.assertEqual(request["count"],6)
+        self.assertTrue(self.app.snapshot()["historyBefore"])
+        p=self.app.current
+        p.history_from=event
+        p.history_thread=chat
+        p.chat_match=({"thread":chat},None)
+        self.app.file_page={"job":before["job"]}
+        self.app.image_page={"job":chat}
+        image,files=Future(),Future()
+        self.app.image_request=(p,chat,1,image)
+        self.app.file_request=(p,before["job"],2,files)
+        self.action("clearProjectHistory",**request)
+        self.assertEqual(self.notices[-1],("historyCleared",dict(path=store.path)))
+        self.assertEqual((p.history_from,p.history_before,p.history_thread,p.chat_match),(None,None,"",None))
+        self.assertTrue(image.cancelled() and files.cancelled())
+        self.assertIsNone(self.app.file_page)
+        self.assertIsNone(self.app.image_page)
+        self.assertFalse(store.sidebar_threads([store.path]))
+        self.assertFalse(self.app.snapshot()["events"])
+        with closing(store.connect()) as db:
+            for table in ("events","chats","first_turns","chat_images","chat_layouts","chat_activity",
+                          "execution_models","execution_outputs","visual_batches"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0],0,table)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        after=store.read()
+        self.assertEqual((after["job"],after["phase"],after["session"],after["summary"]),("","idle","",""))
+        self.assertNotIn("asked",after)
+        for field in ("chat","last","task_mode","preferred_mode","display_path","notebook_version","auto_notes"):
+            self.assertEqual(after[field],before[field],field)
+        self.assertEqual(file.read_text(),"keep me")
+        self.action("submit",text="继续")
+        self.assertEqual(store.read()["auto_context"]["progress"],"已完成首页")
+
+    def test_clear_history_targets_other_project_only_and_rejects_stale_requests(self):
+        self.action("submit",text="keep active")
+        before=self.app.snapshot()
+        other=Store(self.root,self.app.home)
+        with other.update() as s:
+            enqueue(s,"old","console")
+            s.update(phase="done",display_path=other.path)
+            enqueue(s,"new","console")
+            s["phase"]="done"
+        request=self.history_request(other)
+        for invalid in (dict(target="unknown"),dict(path="else"),dict(count=True),dict(latest=True),
+                        dict(latestJob="wrong"),dict(count=1),dict(latest=0)):
+            with self.assertRaises(ValueError):
+                self.action("clearProjectHistory",**{**request,**invalid})
+        oldest=other.events()[0]
+        other.delete_thread(other.path,oldest[2],oldest[0])
+        with self.assertRaisesRegex(ValueError,"changed"):
+            self.action("clearProjectHistory",**request)
+        request=self.history_request(other)
+        with other.update() as s:
+            log(s,"系统","late result")
+        with self.assertRaisesRegex(ValueError,"changed"):
+            self.action("clearProjectHistory",**request)
+        self.assertEqual(other.events()[-1][-1],"late result")
+        self.action("clearProjectHistory",**self.history_request(other))
+        self.assertFalse(other.events())
+        self.assertEqual(other.read()["phase"],"idle")
+        self.assertEqual(len(self.app.projects),1)
+        self.assertEqual(self.app.snapshot()["events"],before["events"])
+        self.assertTrue(self.app.snapshot()["active"])
+
+    def test_clear_history_rejects_activity_and_rolls_back_all_tables_on_failure(self):
+        store=self.app.store
+        self.action("submit",text="running")
+        def blocked():
+            events,state=store.events(),store.read()
+            with self.assertRaisesRegex(ValueError,"Finish or stop"):
+                self.action("clearProjectHistory",**self.history_request(store))
+            self.assertEqual((store.events(),store.read()),(events,state))
+        blocked()
+        self.action("queue",text="waiting")
+        self.action("cancel")
+        blocked()
+        self.action("unqueue",id=store.read()["queue"][0]["id"])
+        chat,_,_=store.begin_chat("","pending")
+        blocked()
+        store.finish_chat(chat,("https://gemini.google.com/app/other","turn","answer"))
+        events,state=store.events(),store.read()
+        with closing(store.connect()) as db:
+            db.execute("""CREATE TRIGGER fail_clear BEFORE DELETE ON chats
+                          BEGIN SELECT RAISE(ABORT,'simulated failure'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"simulated failure"):
+            self.action("clearProjectHistory",**self.history_request(store))
+        self.assertEqual((store.events(),store.read()),(events,state))
+        self.assertEqual(store.chat_target(chat)[1],"turn")
 
     def test_project_switch_keeps_data_separate(self):
         self.action("submit",text="First task <script>")

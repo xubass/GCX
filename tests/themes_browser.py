@@ -81,7 +81,11 @@ def exercise(browser, language, width, height):
     draft = "保留这份草稿 / keep this draft"
     page.fill("#entry", draft)
     page.click("[data-do=settings]")
-    assert page.get_by_role("tab").count()==4
+    sections = ["appearance","tasks","shortcuts","connection","storage"]
+    def check_tabs(names):
+        assert page.get_by_role("tab").evaluate_all("tabs=>tabs.map(t=>t.id)")==[
+            "settings-tab-"+name for name in names]
+    check_tabs(sections)
     assert page.get_by_role("tablist").get_attribute("aria-orientation")=="vertical"
     assert page.locator("#modal").bounding_box()==dict(x=0,y=0,width=width,height=height)
     nav=page.get_by_role("tablist").bounding_box()
@@ -98,6 +102,7 @@ def exercise(browser, language, width, height):
     check_group("appearance")
     page.keyboard.press("End")
     assert page.locator("[role=tab]").last.get_attribute("aria-selected")=="true"
+    assert page.evaluate("messages.at(-1).cmd")== "storageInfo"
     page.click("#settings-tab-shortcuts")
     check_group("shortcuts")
     assert page.locator("#settings-shortcuts .shortcut").count()==3
@@ -157,7 +162,7 @@ def exercise(browser, language, width, height):
     assert page.evaluate("document.activeElement.matches('.locale-choices [aria-pressed=true]')")
     check_tray(page.evaluate("messages.at(-1)"))
     assert page.input_value("#entry") == draft
-    assert page.evaluate("messages.every(m=>['theme','ready'].includes(m.cmd))")
+    assert page.evaluate("messages.map(m=>m.cmd).filter(cmd=>cmd!=='theme')")==["ready","storageInfo"]
     load("pine", False)
     page.click("[data-do=settings]")
     assert selected() == "pine"
@@ -175,7 +180,7 @@ def exercise(browser, language, width, height):
     page.fill("#entry", draft)
     page.click("[data-do=settings]")
     check_group("appearance")
-    assert page.get_by_role("tab").count()==6
+    check_tabs(sections+["startup","updates"])
     page.click("#settings-tab-updates")
     check_group("updates")
     assert "1.0.1" in page.inner_text("#settings-updates")
@@ -192,7 +197,8 @@ def exercise(browser, language, width, height):
     search.press("Enter")
     assert page.evaluate("document.activeElement.id")=="settings-tab-tasks"
     page.keyboard.press("Escape")
-    assert page.get_by_role("tab").count()==6 and search.input_value()==""
+    check_tabs(sections+["startup","updates"])
+    assert search.input_value()==""
     assert search.evaluate("el=>el===document.activeElement")
     search.fill("NoResult-Dummy")
     assert page.locator(".settings-empty").is_visible()

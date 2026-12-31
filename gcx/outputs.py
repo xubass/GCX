@@ -9,7 +9,7 @@ import re
 import time
 
 from .codex_model import session_model
-from .previews import project_file
+from .previews import WRITE, project_file, result_rows
 from .state import SOURCES
 
 
@@ -24,7 +24,6 @@ REF = re.compile(
     rf'''|(?:['"‘“\x60]|\]\()((?:[^'"‘’“”\x60\r\n]|(?<=\w)'(?=\w)){{1,512}}?{EXT})(?=['"’”\x60)])'''
     rf'''|(?:(?:^|[\s：，、（(【\[])(?:(?:请帮我|请|帮我)?{ACTION})?|{ACTION})'''
     rf'''((?:[a-z]:[\\/][\w./\\ '()-]{{1,510}}?|[\w./\\'-]+){EXT})(?![\w/\\?#]|\.[\w])''', re.I|re.M)
-WRITE = re.compile(r"第 \d+ 步已交给 /cx · workspace-write")
 MAX_FILES = 24
 
 
@@ -246,7 +245,7 @@ def task_files(store,job):
                 kind = "add"
             changes[key] = (name,kind,start,end,tuple(identity))
     # Reports can also describe files created by a program rather than apply_patch.
-    for _,_,_,author,text in rows:
+    for _,_,_,author,text in result_rows(rows,job):
         if author not in ("Codex","Gemini · 结论","人工摘要"):
             continue
         for match in REF.finditer(text):

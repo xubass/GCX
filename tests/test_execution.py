@@ -73,6 +73,17 @@ class ExecutionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 interpret(json.dumps(dict(gcx="id",action="edit",text="a",**{key:value})),"id")
 
+    def test_independent_checks_in_one_round(self):
+        s=self.store.read()
+        enqueue(s,"优化商城","console",workflow={"visual":True})
+        for prompt in (request(s,"this"),task_prompt(dict(s,mode="workspace-write",request="修改页面"))):
+            self.assertIn("只做一次集中检查",prompt)
+            self.assertIn("分别设置超时",prompt)
+            self.assertIn("保留已完成的结果",prompt)
+            self.assertIn("继续其余独立检查",prompt)
+            self.assertNotIn("优先使用一个现有命令",prompt)
+        self.assertNotIn("集中检查",task_prompt(dict(s,mode="read",request="查找入口")))
+
     @unittest.skipUnless(adapters.DELEGATE.is_file(),"local oil-delegate skill required")
     def test_real_runner_command_without_launching_it(self):
         delegate=gcx_dispatch.load(adapters.DELEGATE)

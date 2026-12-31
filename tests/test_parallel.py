@@ -38,12 +38,15 @@ class FakeGemini:
         self.names[chat] = name
         return self.views[chat].copy()
 
+    def inspect(self):
+        return self.views[self.visible].copy()
+
     def check(self, ok):
         if not ok:
             self.errors.append("wrong chat, duplicate request, or overlapping turns")
             raise AssertionError(self.errors[-1])
 
-    def reconnect(self, chat, stopped, *, asked=""):
+    def reconnect(self, chat, stopped, *, asked="", report_draft=None):
         if self.draft:
             raise RuntimeError("Wait for Gemini to finish, then clear the draft and try again.")
         self.check(self.busy is None or self.busy==chat)
@@ -208,6 +211,28 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(p.pending[0],"tick")
         self.until(lambda:p.store.read()["phase"]=="done")
         self.assertEqual(len(self.screen.sent),1)
+
+    def test_withdrawal_window_does_not_block_another_project(self):
+        p=self.app.current
+        self.app.scheduler.set_limit(1)
+        self.until(lambda:p.pending is None and self.app.scheduler.owner is None)
+        self.screen.answer[p.name]="done"
+        self.act("submit",text="hello")
+        self.act("steer",text="wait before sending")
+        event=self.app.snapshot()["pendingInstructionIds"][0]
+        self.app.pulse()
+        self.assertIsNone(p.pending)
+        self.assertEqual(p.store.read()["phase"],"queued")
+        other=self.start("other")
+        self.until(lambda:other.store.read()["phase"]=="waiting")
+        self.assertEqual(p.store.read()["phase"],"queued")
+        self.select(p.name)
+        self.act("withdrawInstruction",id=event)
+        self.assertNotIn("instruction_after",p.store.read())
+        self.until(lambda:p.store.read()["phase"]=="done")
+        sent=[text for chat,text in self.screen.sent if chat==p.store.read()["chat"]]
+        self.assertEqual(len(sent),1)
+        self.assertNotIn("wait before sending",sent[0])
 
     def test_turn_speedup_keeps_two_identical_samples(self):
         p=self.app.current
@@ -524,6 +549,47 @@ class ParallelTests(unittest.TestCase):
         self.assertIn('"剩余次数":0',self.screen.sent[-1][1])
         p.router.codex.dispatch.assert_called_once()
 
+    def test_submit_stranded_receipt_through_reconnect_and_review(self):
+        send=self.screen.send
+        blocked=[]
+        def interrupt(chat,after,text,**kwargs):
+            if self.screen.sent and not blocked:
+                self.screen.views[chat]["draft"]=True
+                self.screen.draft=True
+                blocked.append((chat,after,text))
+                raise adapters.NotSubmitted("Gemini could not open in the background. Nothing was sent.")
+            send(chat,after,text,**kwargs)
+        self.screen.send=interrupt
+        p=self.start("alpha")
+        self.until(lambda:p.store.read()["phase"]=="error" and not p.pending)
+        self.act("disconnect")
+        state=p.store.read()
+        self.assertTrue(self.app.snapshot()["canSubmitReport"])
+        desktop=adapters.Desktop.__new__(adapters.Desktop)
+        desktop.inspect=lambda:self.screen.views[self.screen.visible].copy()
+        def operation(op,**data):
+            if op=="open":
+                return {"opened":True}
+            self.assertEqual((data["chat"],data["after"],data["body"]),blocked[0])
+            if op=="check_task_draft":
+                return {"matches":True}
+            self.assertEqual(op,"send")
+            self.assertTrue(data["reuseReport"])
+            self.assertNotIn("pictures",data)
+            self.screen.draft=False
+            self.screen.views[data["chat"]]["draft"]=False
+            send(data["chat"],data["after"],data["body"])
+            return {"sent":True}
+        desktop.call=Mock(side_effect=operation)
+        desktop.read=self.screen.read
+        p.router.desktop=desktop
+        self.act("submitReport",tag=state["tag"])
+        self.until(lambda:p.store.read()["phase"]=="done")
+        self.assertEqual([op.args[0] for op in desktop.call.call_args_list].count("send"),1)
+        self.assertEqual(len(self.screen.sent),2)
+        self.assertEqual(p.store.read()["job"],state["job"])
+        p.router.codex.dispatch.assert_called_once()
+
     def test_already_linked_busy_client_waits_and_uses_original_queue_once(self):
         p=self.start("alpha")
         chat=self.screen.visible
@@ -549,7 +615,7 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(p.store.read()["phase"],"waiting")
         p.router.codex.dispatch.assert_not_called()
 
-    def test_draft_during_wait_preserves_the_turn_until_manual_reconnect(self):
+    def test_draft_during_wait_preserves_the_turn_and_allows_manual_reconnect(self):
         p=self.start("alpha")
         self.until(lambda:p.store.read()["phase"]=="waiting" and not p.pending)
         chat=self.screen.visible
@@ -564,6 +630,169 @@ class ParallelTests(unittest.TestCase):
         self.until(lambda:p.store.read()["phase"]=="done")
         self.assertEqual(len(self.screen.sent),2)
         p.router.codex.dispatch.assert_called_once()
+
+    def check_once(self, p):
+        p.next_watch=0
+        self.until(lambda:self.app.scheduler.work_check is not None)
+        self.until(lambda:self.app.scheduler.work_check is None)
+
+    def test_idle_home_recovers_after_attachment_only_for_original_project(self):
+        p=self.start("alpha")
+        chat=self.screen.visible
+        self.screen.views[chat].update(hasAttachments=True,draft=True)
+        self.until(lambda:p.watch_reason=="attachments")
+        self.screen.views[chat].update(hasAttachments=False,draft=False)
+        home=dict(chat=chat.rsplit("/",1)[0],last="",foreground=False,blank=True,
+                  draft=False,busy=False,editorEnabled=True,taskMode=False)
+        self.screen.inspect=Mock(return_value=home)
+        self.screen.restore_idle=Mock(return_value=self.screen.views[chat].copy())
+        for extra in (dict(chat="https://gemini.google.com/app/another"),dict(chat="https://gemini.google.com/u/2/app"),
+                      dict(foreground=True),dict(temporary=True),dict(busy=True),dict(hasAttachments=True),
+                      dict(hasQuery=True),dict(hasAnswer=True),dict(draft=True),dict(cloaked=True),dict(editorEnabled=False)):
+            self.screen.inspect.return_value=dict(home,**extra)
+            self.check_once(p)
+            self.assertFalse(p.linked)
+            self.screen.restore_idle.assert_not_called()
+        self.screen.inspect.return_value=home
+        self.check_once(p)
+        self.assertEqual(p.watch_reason,"home")
+        self.screen.restore_idle.assert_not_called()
+        self.assertTrue(self.app.scheduler.client.handle is None)
+        self.check_once(p)
+        self.assertTrue(p.linked)
+        self.screen.restore_idle.assert_called_once_with(chat,"home")
+        self.until(lambda:p.store.read()["phase"]=="done")
+        p.router.codex.dispatch.assert_called_once()
+        self.assertEqual(len(self.screen.sent),2)
+
+    def test_limits_recovery_on_completed_task_never_executes_another_step(self):
+        p=self.start("alpha")
+        self.until(lambda:p.store.read()["phase"]=="done")
+        original=p.store.read()
+        chat=original["chat"]
+        with patch.object(self.screen,"read",side_effect=RuntimeError(adapters.USAGE_OPEN)):
+            self.until(lambda:bool(p.watch_reason))
+        self.screen.restore_idle=Mock(return_value=self.screen.views[chat].copy())
+        with patch.object(self.screen,"inspect",side_effect=RuntimeError(adapters.USAGE_OPEN)):
+            self.check_once(p)
+            self.assertEqual(p.watch_reason,"usage")
+            self.screen.restore_idle.assert_not_called()
+            self.check_once(p)
+        self.screen.restore_idle.assert_called_once_with(chat,"usage")
+        self.assertTrue(p.linked)
+        self.assertEqual(p.store.read()["phase"],"done")
+        self.assertEqual(p.store.read()["last"],original["last"])
+        self.assertEqual(len(self.screen.sent),2)
+        p.router.codex.dispatch.assert_called_once()
+
+    def test_attachment_block_on_receipt_watches_until_clear_and_finishes_once(self):
+        p=self.start("alpha")
+        chat=p.store.read()["chat"]
+        def leave_attachment(*args,**kwargs):
+            self.screen.views[chat].update(draft=True,hasAttachments=True)
+            return dict(codex_session_id="first",codex_response="saved receipt")
+        p.router.codex.dispatch.side_effect=leave_attachment
+        self.until(lambda:p.watch_reason=="attachments")
+        saved=p.store.read()
+        self.assertEqual(saved["phase"],"report")
+        self.assertEqual(self.app.snapshot()["watchReason"],"attachments")
+        self.assertFalse(p.linked)
+        self.assertGreater(p.next_watch,time.monotonic())
+        navigation=self.screen.navigation.copy()
+        self.check_once(p)
+        self.assertIsNone(self.app.scheduler.client.handle)
+        self.assertFalse(self.app.scheduler.admitted)
+        self.assertTrue(self.screen.views[chat]["hasAttachments"])
+        self.screen.views[chat].update(hasAttachments=False)
+        self.check_once(p)
+        self.assertEqual(self.app.snapshot()["watchReason"],"draft")
+        self.assertEqual(len(self.screen.sent),1)
+        self.screen.views[chat].update(draft=False)
+        self.check_once(p)
+        self.assertTrue(p.linked)
+        self.assertFalse(p.error or p.watch_reason or p.stop.is_set())
+        self.until(lambda:p.store.read()["phase"]=="done")
+        self.assertEqual(p.store.read()["job"],saved["job"])
+        self.assertEqual(p.store.read()["session"],"first")
+        self.assertEqual(self.screen.navigation,navigation)
+        self.assertEqual(len(self.screen.sent),2)
+        self.assertIn("saved receipt",self.screen.sent[-1][1])
+        p.router.codex.dispatch.assert_called_once()
+
+    def test_reconnect_failure_only_observes_original_idle_turn_after_user_clears_draft(self):
+        p=self.start("alpha")
+        chat=self.screen.visible
+        self.screen.views[chat]["draft"]=True
+        self.until(lambda:bool(p.error))
+        with patch.object(self.screen,"reconnect",side_effect=RuntimeError(adapters.TASK_DRAFT)):
+            self.act("reconnect")
+            self.until(lambda:p.watch_reason=="draft")
+        self.screen.views[chat]["draft"]=False
+        original=self.screen.views[chat].copy()
+        for change in (dict(taskMode=False),dict(temporary=True),dict(chat="other"),dict(busy=True),
+                       dict(editorEnabled=False),dict(last="another"),dict(hasAttachments=True)):
+            self.screen.views[chat]=dict(original,**change)
+            self.check_once(p)
+            self.assertFalse(p.linked,change)
+            self.assertEqual(p.store.read()["last"],original["last"])
+        self.screen.views[chat]=original
+        with patch.object(self.screen,"inspect",side_effect=subprocess.TimeoutExpired("inspect",10)):
+            self.check_once(p)
+            self.assertEqual(p.watch_reason,"connection")
+        with patch.object(self.screen,"read",return_value=dict(original,draft=True)):
+            self.check_once(p)
+        self.assertFalse(self.screen.sent)
+        self.check_once(p)
+        self.until(lambda:p.store.read()["phase"]=="done")
+        self.assertEqual(len(self.screen.sent),2)
+        p.router.codex.dispatch.assert_called_once()
+
+    def test_watch_after_draft_only_recovers_waiting_echo_without_resending(self):
+        p=self.start("alpha")
+        self.until(lambda:p.store.read()["phase"]=="waiting" and not p.pending)
+        chat=self.screen.visible
+        self.screen.views[chat]["draft"]=True
+        self.until(lambda:p.watch_reason=="draft")
+        self.screen.views[chat].update(draft=False,question="gcx another task")
+        self.check_once(p)
+        self.assertEqual(p.watch_reason,"changed")
+        self.assertFalse(p.linked)
+        self.assertEqual(len(self.screen.sent),1)
+        self.screen.views[chat]["question"]=self.screen.sent[0][1]
+        self.check_once(p)
+        self.until(lambda:p.store.read()["phase"]=="done")
+        self.assertEqual(len(self.screen.sent),2)
+        p.router.codex.dispatch.assert_called_once()
+
+    def test_passive_check_respects_pause_stop_and_late_completion(self):
+        p=self.start("alpha")
+        self.screen.views[self.screen.visible]["draft"]=True
+        self.until(lambda:bool(p.watch_reason))
+        self.act("pause")
+        p.next_watch=0
+        self.app.pulse()
+        self.assertIsNone(self.app.scheduler.work_check)
+        self.assertFalse(self.app.snapshot()["watchReason"])
+        with patch.object(self.screen,"reconnect",side_effect=RuntimeError(adapters.TASK_DRAFT)):
+            self.act("resume")
+            self.until(lambda:p.watch_reason=="draft")
+        self.screen.views[self.screen.visible]["draft"]=False
+        p.next_watch=0
+        self.until(lambda:self.app.scheduler.work_check is not None)
+        self.act("stopConnect")
+        self.until(lambda:self.app.scheduler.work_check is None)
+        self.assertTrue(p.disconnected_by_user)
+        self.assertFalse(p.linked or p.watch_reason or self.screen.sent)
+        self.assertFalse(self.app.snapshot()["autoConnectEnabled"])
+        p.router.codex.dispatch.assert_not_called()
+
+    def test_disabled_auto_connect_never_watches_a_draft(self):
+        p=self.start("alpha")
+        self.app.automatic=False
+        self.screen.views[self.screen.visible]["draft"]=True
+        self.until(lambda:bool(p.error))
+        self.assertFalse(p.watch_reason or p.linked)
+        self.assertFalse(self.screen.sent)
 
     def test_busy_before_navigation_expires_without_consuming_task(self):
         self.screen.reconnect=Mock(side_effect=adapters.GeminiBusy())
