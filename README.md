@@ -2,6 +2,10 @@
 
 **在 Windows 上用 Gemini 规划任务，用 Codex 修改本地项目，再回到 Gemini 核对结果。**
 
+## [下载 GCX 1.0.33 安装包（Windows x64，16.8 MiB）](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe)
+
+直接运行 `GCX-Setup-1.0.33.exe`，首次启动时按提示配置环境。[查看发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.33) · [下载 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe.sha256)
+
 [安装与登录](docs/getting-started.md) · [对话](docs/chat.md) · [工作任务](docs/work.md) · [数据与隐私](docs/data.md) · [常见问题](docs/troubleshooting.md) · [开发与命令行](docs/development.md)
 
 GCX 把对话、项目文件夹、修改授权和执行记录放在一个窗口中。你可以先让它只读检查项目，确认方案后再决定允许哪一步写入。只想和 Gemini 聊天时，可以跳过 Codex。
@@ -14,7 +18,7 @@ GCX 把对话、项目文件夹、修改授权和执行记录放在一个窗口�
 
 | 你手头有 | 第一步 |
 | --- | --- |
-| Windows 安装包 | 运行 `GCX-Setup-1.0.33.exe`，打开 GCX，按[首次使用引导](docs/getting-started.md#首次启动)补齐缺失组件 |
+| Windows 安装包 | 运行 [GCX-Setup-1.0.33.exe](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe)，打开 GCX，按[首次使用引导](docs/getting-started.md#首次启动)补齐缺失组件 |
 | 已安装的 GCX | 打开 **设置 → 版本与更新** 查看运行版本。升级后从托盘退出，再打开 GCX |
 | GitHub 源码 | 按[开发指南](docs/development.md#从源码启动)准备 Python、Pillow 和 WebView2，再运行仓库根目录的 `GCX.cmd` |
 

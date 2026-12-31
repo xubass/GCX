@@ -4,6 +4,23 @@
 
 适用于 Windows x64 安装版 1.0.33。如果下载的是仓库源码，先看[从源码启动](development.md#从源码启动)。
 
+## 下载安装包
+
+**[直接下载 GCX-Setup-1.0.33.exe](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe)**（16.8 MiB）
+
+也可以进入 [GitHub Releases](https://github.com/xubass/GCX/releases/tag/v1.0.33)，展开 **Assets**，选择以 `.exe` 结尾的文件。安装时只需要这一份文件。`.sha256` 用于校验下载内容，**Source code** 是源码压缩包。
+
+<details>
+<summary>如何核对下载文件的完整性？</summary>
+
+在安装包所在目录打开 PowerShell，运行以下命令。将输出的 `Hash` 与 [SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe.sha256) 中的第一串字符比较，字母大小写不影响结果。若不一致，请勿运行该文件。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.33.exe"
+```
+
+</details>
+
 ## 首次启动
 
 1. 运行 `GCX-Setup-1.0.33.exe`，按提示安装到当前 Windows 用户。安装版内置 Python 3.12、Pillow 和桌面适配器。缺少 WebView2 时，交互式安装程序会询问是否安装。
