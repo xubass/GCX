@@ -118,17 +118,32 @@ def fetch_release():
     return json.loads(raw.decode("utf-8"))
 
 
+def _cached_offer(cache, running):
+    """An offline client can still show a known update, never claim it is current."""
+    try:
+        with cache.open("rb") as stream:
+            saved = json.loads(stream.read(MAX_RESPONSE + 1))
+        checked = saved["checked"]
+        if type(checked) is int and 0 <= time.time() - checked < CACHE_SECONDS:
+            result = parse_release(saved["release"], running)
+            if result["status"] == "available":
+                return dict(checked=checked, cached=True, **result)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        pass
+    return None
+
+
 def _check(cache, running, manual):
-    if not manual:
-        try:
-            with cache.open("rb") as stream:
-                saved = json.loads(stream.read(MAX_RESPONSE + 1))
-            checked = saved["checked"]
-            if type(checked) is int and 0 <= time.time() - checked < CACHE_SECONDS:
-                return dict(checked=checked, **parse_release(saved["release"], running)), None
-        except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
-            pass
-    data = fetch_release()
+    # The window schedules periodic checks. A new launch must see releases
+    # published since the previous window, even if it closed a minute ago.
+    try:
+        data = fetch_release()
+    except HTTPError:
+        raise  # Honor explicit server errors, including rate limits and removals.
+    except (OSError, HTTPException):
+        if not manual and (offer := _cached_offer(cache, running)):
+            return offer, None
+        raise
     result = parse_release(data, running)
     result["checked"] = int(time.time())
     return result, data

@@ -4,10 +4,10 @@
 
 ## 从源码启动
 
-要使用与 Windows 安装版 1.0.35 对应的源码，请[下载源码 ZIP](https://github.com/xubass/GCX/archive/refs/tags/v1.0.35.zip) 并解压，或在 PowerShell 中检出发布标签。
+要使用与 Windows 安装版 1.0.36 对应的源码，请[下载源码 ZIP](https://github.com/xubass/GCX/archive/refs/tags/v1.0.36.zip) 并解压，或在 PowerShell 中检出发布标签。
 
 ```powershell
-git clone --branch v1.0.35 --single-branch https://github.com/xubass/GCX.git
+git clone --branch v1.0.36 --single-branch https://github.com/xubass/GCX.git
 Set-Location GCX
 ```
 
@@ -108,7 +108,7 @@ python.exe -I -B -X utf8 release\publish.py --install
 
 [一键更新 GCX.cmd](../一键更新%20GCX.cmd) 和已绑定开发目录的 **设置 → 版本与更新 → 更新** 都会打包本机开发目录里的内容。请先核对目录和改动。这个操作不会从 GitHub 拉取源码，也不会上传安装包。发布脚本见 [release/publish.py](../release/publish.py)。
 
-首次构建的默认版本由 [release/VERSION](../release/VERSION) 指定，`v1.0.35` 对应 `1.0.35`。本机已有相同或更高版本时，发布内容变化会自动增加补丁版本号，未改变时复用现有版本号。需要指定新的主版本或次版本时，可传入 `--version 1.1.0` 等更高的版本号。更换开发目录后，从新目录运行一次本地发布脚本以更新绑定。直接在新电脑运行安装包不会绑定开发目录，可以通过运行新版安装包更新。
+首次构建的默认版本由 [release/VERSION](../release/VERSION) 指定，`v1.0.36` 对应 `1.0.36`。本机已有相同或更高版本时，发布内容变化会自动增加补丁版本号，未改变时复用现有版本号。需要指定新的主版本或次版本时，可传入 `--version 1.1.0` 等更高的版本号。更换开发目录后，从新目录运行一次本地发布脚本以更新绑定。直接在新电脑运行安装包不会绑定开发目录，可以通过运行新版安装包更新。
 
 从 1.0.35 开始，设置里的本地更新由已安装版本的后台进程执行。GCX 根据发布脚本返回的打包、校验和安装阶段显示进度。安装完成后只切换版本指针，不中断旧窗口。检查重启和恢复流程时，可运行以下离线测试。
 
@@ -122,13 +122,13 @@ python.exe -B -X utf8 tests\release_windows.py
 
 ### 发布可被客户端发现的更新
 
-1. 确定一个高于已发布版本的三段数字版本号。同步修改 [release/VERSION](../release/VERSION)，从待发布的源码构建，公开发布时显式传入版本号，例如 `python.exe -I -B -X utf8 release\publish.py --version 1.0.35`，避免本机已安装版本影响编号。
-2. 在 GitHub 为同一份源码创建 Release 草稿，标签使用 `v1.0.35` 这样的格式。将 [更新日志示例](../release/notes/1.0.35.md) 的内容放入发布正文。客户端识别「本次更新」下的 Markdown 列表，以及下一级的「新增功能」「体验优化」「问题修复」标题。每条写一行，安装说明放在下一个同级标题下。
-3. 上传 `GCX-Setup-1.0.35.exe` 和对应的 `.sha256` 文件，确认版本和文件名一致，测试通过后再发布为最新正式版。Git 提交、单独推送标签、草稿和预发布均不会触发正式版提醒。
+1. 确定一个高于已发布版本的三段数字版本号。同步修改 [release/VERSION](../release/VERSION)，从待发布的源码构建，公开发布时显式传入版本号，例如 `python.exe -I -B -X utf8 release\publish.py --version 1.0.36`，避免本机已安装版本影响编号。
+2. 在 GitHub 为同一份源码创建 Release 草稿，标签使用 `v1.0.36` 这样的格式。将 [更新日志示例](../release/notes/1.0.36.md) 的内容放入发布正文。客户端识别「本次更新」下的 Markdown 列表，以及下一级的「新增功能」「体验优化」「问题修复」标题。每条写一行，安装说明放在下一个同级标题下。
+3. 上传 `GCX-Setup-1.0.36.exe` 和对应的 `.sha256` 文件，确认版本和文件名一致，测试通过后再发布为最新正式版。Git 提交、单独推送标签、草稿和预发布均不会触发正式版提醒。
 
 1.0.34 起，安装版通过 [GitHub 最新正式版接口](https://api.github.com/repos/xubass/GCX/releases/latest) 检查更新。手动检查会跳过缓存，源码启动时仅提供手动检查。点击下载只让默认浏览器访问该版本对应的官方安装包。源码目录及绑定开发目录的本地打包流程保持独立。
 
-### 核对 1.0.35 构建指纹
+### 核对 1.0.36 构建指纹
 
 发布时使用 Windows x64 官方 Python 3.12.5 和 Pillow 12.2.0。以下命令读取构建所用的源码和依赖文件，计算安装包内 `release.json` 记录的 `sourceHash`。
 
@@ -136,7 +136,7 @@ python.exe -B -X utf8 tests\release_windows.py
 python.exe -I -B -X utf8 -c "import sys; sys.path.insert(0, 'release'); import publish; print(publish.fingerprint())"
 ```
 
-预期值为 `6a05316c01ff1a115e4d7b6796efce97b29de352031d1aa46bb8e8544ffb49a7`。指纹包含 Python 的完整版本信息、Pillow 版本、构建文件路径和原始字节，换行符变化也会影响结果。核对下载的安装包本身请使用[安装包 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.35/GCX-Setup-1.0.35.exe.sha256)。
+预期值为 `dcef021c07ab9513d8a0d72dd40a43cc9bb91e49e3c43708a957bf06ae209283`。指纹包含 Python 的完整版本信息、Pillow 版本、构建文件路径和原始字节，换行符变化也会影响结果。核对下载的安装包本身请使用[安装包 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.36/GCX-Setup-1.0.36.exe.sha256)。
 
 ## 测试
 

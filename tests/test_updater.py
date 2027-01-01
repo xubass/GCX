@@ -88,23 +88,44 @@ class CheckerTests(unittest.TestCase):
         self.checker.pending.result(timeout=3)
         return self.checker.poll()
 
-    def test_restart_cache_manual_bypass_and_expiry(self):
-        result = self.check()
-        self.assertEqual(result["version"], "1.0.35")
+    def test_restart_finds_release_published_after_recent_check(self):
+        self.fetch.return_value = release("1.0.33")
+        self.assertEqual(self.check(True)["status"],"current")
+        # A 1.0.34 window checked before publication, then restarted a few minutes later.
+        self.fetch.return_value = release("1.0.35")
         self.checker = updater.Checker(self.home,"1.0.34")
-        self.assertEqual(self.check(), result)
-        self.fetch.assert_called_once()
-        self.fetch.return_value = release("1.0.36")
-        self.assertEqual(self.check(True)["version"],"1.0.36")
+        self.assertEqual(self.check()["version"],"1.0.35")
         self.assertEqual(self.fetch.call_count,2)
-        with patch("gcx.updater.time.time",return_value=time.time()+12*3600):
-            self.check()
-        self.assertEqual(self.fetch.call_count,3)
-        self.checker.cache.write_text("broken",encoding="utf-8")
-        self.check()
+        self.assertEqual(json.loads(self.checker.cache.read_text("utf-8"))["release"]["tag_name"],"v1.0.35")
+        self.fetch.return_value = release("1.0.36")
+        self.checker = updater.Checker(self.home,"1.0.34")
+        self.assertEqual(self.check()["version"],"1.0.36")
+        self.fetch.return_value = release("1.0.34")
+        self.assertEqual(self.check(True)["status"],"current")
         self.assertEqual(self.fetch.call_count,4)
-        self.checker = updater.Checker(self.home,"1.0.36")
-        self.assertEqual(self.check()["status"],"current")
+
+    def test_offline_fallback_only_uses_a_recent_valid_update(self):
+        saved=self.check()
+        before=self.checker.cache.read_bytes()
+        self.fetch.side_effect=TimeoutError()
+        self.checker=updater.Checker(self.home,"1.0.34")
+        self.assertEqual(self.check(),dict(saved,cached=True))
+        self.assertEqual(self.checker.cache.read_bytes(),before)
+        self.assertEqual(self.check(True),dict(status="offline"))
+        self.assertFalse(self.checker.available)
+        self.checker=updater.Checker(self.home,"1.0.35")
+        self.assertEqual(self.check(),dict(status="offline"))
+        self.checker=updater.Checker(self.home,"1.0.34")
+        with patch("gcx.updater.time.time",return_value=saved["checked"]+12*3600):
+            self.assertEqual(self.check(),dict(status="offline"))
+        self.checker.cache.write_text("broken",encoding="utf-8")
+        self.assertEqual(self.check(),dict(status="offline"))
+
+    def test_invalid_official_release_does_not_fall_back_to_old_update(self):
+        self.check()
+        self.fetch.return_value=dict(release("1.0.36"),assets=[])
+        self.assertEqual(self.check(),dict(status="invalid"))
+        self.assertFalse(self.checker.available)
 
     def test_errors_and_timeout_do_not_block_or_leak_details(self):
         for exc, status in ((TimeoutError("private"), "offline"), (ValueError("private"), "invalid"),

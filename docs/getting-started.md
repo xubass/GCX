@@ -2,28 +2,28 @@
 
 [返回首页](../README.md) · [工作任务](work.md) · [常见问题](troubleshooting.md)
 
-适用于 Windows x64 安装版 1.0.35。如果下载的是仓库源码，先看[从源码启动](development.md#从源码启动)。
+适用于 Windows x64 安装版 1.0.36。如果下载的是仓库源码，先看[从源码启动](development.md#从源码启动)。
 
 ## 下载安装包
 
-**[直接下载 GCX-Setup-1.0.35.exe](https://github.com/xubass/GCX/releases/download/v1.0.35/GCX-Setup-1.0.35.exe)**（16.9 MiB）
+**[直接下载 GCX-Setup-1.0.36.exe](https://github.com/xubass/GCX/releases/download/v1.0.36/GCX-Setup-1.0.36.exe)**（16.9 MiB）
 
-也可以进入 [GitHub Releases](https://github.com/xubass/GCX/releases/tag/v1.0.35)，展开 **Assets**，选择以 `.exe` 结尾的文件。安装时只需要这一份文件。`.sha256` 用于校验下载内容，**Source code** 是源码压缩包。
+也可以进入 [GitHub Releases](https://github.com/xubass/GCX/releases/tag/v1.0.36)，展开 **Assets**，选择以 `.exe` 结尾的文件。安装时只需要这一份文件。`.sha256` 用于校验下载内容，**Source code** 是源码压缩包。
 
 <details>
 <summary>如何核对下载文件的完整性？</summary>
 
-在安装包所在目录打开 PowerShell，运行以下命令。将输出的 `Hash` 与 [SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.35/GCX-Setup-1.0.35.exe.sha256) 中的第一串字符比较，字母大小写不影响结果。若不一致，请勿运行该文件。
+在安装包所在目录打开 PowerShell，运行以下命令。将输出的 `Hash` 与 [SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.36/GCX-Setup-1.0.36.exe.sha256) 中的第一串字符比较，字母大小写不影响结果。若不一致，请勿运行该文件。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.35.exe"
+Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.36.exe"
 ```
 
 </details>
 
 ## 首次启动
 
-1. 运行 `GCX-Setup-1.0.35.exe`，按提示安装到当前 Windows 用户。安装版内置 Python 3.12、Pillow 和桌面适配器。缺少 WebView2 时，交互式安装程序会询问是否安装。
+1. 运行 `GCX-Setup-1.0.36.exe`，按提示安装到当前 Windows 用户。安装版内置 Python 3.12、Pillow 和桌面适配器。缺少 WebView2 时，交互式安装程序会询问是否安装。
 2. 从桌面或开始菜单打开 **GCX**。环境已经就绪时直接进入主界面。若出现欢迎页，可以逐项安装，缺少多项时也可以点 **一键安装缺失组件**。
 3. 在对应应用里用自己的账号完成登录。回到 GCX 会自动复检，也可以点 **重新检测**。已登录 Gemini 的用户可选 **仅使用对话**。全部就绪后点 **进入 GCX**。
 4. 暂时不配置时选 **稍后设置**。以后从 **设置 → 连接 → 环境检查 → 检查环境** 重新打开。
@@ -81,9 +81,11 @@ Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.35.exe"
 
 ## 更新和回退
 
-**从 1.0.33 升级**　直接从 [GitHub 正式发行页](https://github.com/xubass/GCX/releases/latest) 下载并安装 1.0.35。安装后可以在软件内检查后续正式版本。
+**从 1.0.33 升级**　直接从 [GitHub 正式发行页](https://github.com/xubass/GCX/releases/latest) 下载并安装 1.0.36。安装后可以在软件内检查后续正式版本。
 
-**1.0.34 起**　打开主窗口后，安装版会在后台检查更新。已有任务、输入草稿或首次配置时，会等到空闲再提醒。点 **稍后提醒** 或关闭弹窗可推迟 24 小时。**跳过此版本** 仅影响这个版本的自动提醒。打开 **设置 → 版本与更新 → 检查更新** 可以随时重新查询，也可以分别关闭自动检查和弹窗。
+**1.0.34 起**　安装版支持自动检查更新。已有任务、输入草稿或首次配置时，会等到空闲再提醒。打开 **设置 → 版本与更新 → 检查更新** 可以随时重新查询，也可以分别关闭自动检查和弹窗。
+
+**1.0.36 起**　开启自动检查后，每次完整启动都会联网查询最新正式版。保持运行时，每 12 小时检查一次。关闭弹窗或按 Esc 只收起本次提醒，下次启动仍会提示。点 **稍后提醒** 可推迟 24 小时，点 **跳过此版本** 只跳过当前版本。1.0.34 和 1.0.35 启动时会复用 12 小时内的检查结果，关闭弹窗也会推迟提醒 24 小时。
 
 点击 **下载新版** 后，在浏览器下载列表中打开对应的 `.exe`，按提示确认安装。网络不可用时可以继续工作，稍后再手动检查。
 

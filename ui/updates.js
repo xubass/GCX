@@ -2,7 +2,7 @@
 // The controller owns the network and installer URLs. Release text is always plain text.
 const updates=(()=>{
   const hour=3600000;
-  let started=false, checking=false, manualPane=null, latest=null, lastRelease="";
+  let started=false, checking=false, manualPane=null, latest=null, lastRelease="", dismissed="";
   let checkTimer, promptTimer, composing=false, downloadButton=null, localBusy=false;
   const staged=()=>s?.release?.current && s.release.current!==s.release.version;
   const automatic=()=>s?.release && !s.release.source && prefs.autoUpdates && !staged()&&!localUpdate.building();
@@ -31,8 +31,8 @@ const updates=(()=>{
     manualPane=null;
     latest=data;
     if(data.checked)localStorage.setItem("gcxUpdateChecked",String(data.checked));
-    // When the controller reused a recent check, keep the original expiry.
-    schedule(data.checked?Math.max(1000,12*hour+data.checked*1000-Date.now()):hour);
+    // Every launch checks online. Only a successful live check starts the 12-hour interval.
+    schedule(data.checked&&!data.cached?12*hour:hour);
     refresh();
     if(!available())return;
     if(pane){
@@ -41,7 +41,7 @@ const updates=(()=>{
   }
   function offer(){
     clearTimeout(promptTimer);
-    if(!automatic()||!prefs.updatePrompts||!available()||checking||skipped())return;
+    if(!automatic()||!prefs.updatePrompts||!available()||checking||skipped()||dismissed===latest.version)return;
     const delay=delayRemaining();
     if(delay>0){
       promptTimer=setTimeout(offer,delay);
@@ -110,14 +110,20 @@ const updates=(()=>{
       invalid:t("No valid Windows release found. Please try again later.")
     };
     const edition=s.release.source?t("Windows · Source checkout"):t("Windows · Local installation");
-    const hint=staged()?edition:checking?t("Checking GitHub…"):messages[latest?.status]||edition;
+    const hint=staged()?edition:checking?t("Checking GitHub…"):latest?.cached?
+      t("Offline. Showing the last known update."):messages[latest?.status]||edition;
     version.querySelector("#updateStatus").textContent=hint+(time&&!checking?" · "+t("Last checked {time}",{time}):"");
     item.hidden=!available()||checking;
     if(!item.hidden){
       const label=item.querySelector("div");
       label.textContent=t("GCX {version} is available",latest);
       if(skipped())label.append(el("span","",t("Skipped. You can still download this version.")));
-      else if(delayRemaining()>0)label.append(el("span","",t("Reminder postponed for 24 hours.")));
+      else if(delayRemaining()>0){
+        const until=new Date(Number(localStorage.getItem("gcxLaterUntil")));
+        label.append(el("span","",t("Reminders paused until {time}.",{
+          time:until.toLocaleString(language,{dateStyle:"short",timeStyle:"short"})
+        })));
+      }else if(dismissed===latest.version)label.append(el("span","",t("Dismissed until the next launch.")));
     }
   }
   function refresh(){
@@ -134,12 +140,19 @@ const updates=(()=>{
 
   function remember(version,skip){
     clearTimeout(promptTimer);
+    dismissed="";
     if(skip)localStorage.setItem("gcxSkippedUpdate",version);
     else{
       localStorage.setItem("gcxLaterUpdate",version);
       localStorage.setItem("gcxLaterUntil",String(Date.now()+24*hour));
       if(automatic()&&prefs.updatePrompts)promptTimer=setTimeout(offer,24*hour);
     }
+    refresh();
+  }
+  function closeForSession(version){
+    // Only the explicit Remind me later button may snooze across restarts.
+    clearTimeout(promptTimer);
+    dismissed=version;
     refresh();
   }
   function open(fromSettings){
@@ -190,7 +203,7 @@ const updates=(()=>{
     show(t("GCX {version} is available",{version}),[panel],[
       btn(t("Skip this version"),"update-skip",()=>dismiss(true)),
       btn(t("Remind me later"),"secondary",()=>dismiss(false)),download
-    ],()=>remember(version,false));
+    ],()=>closeForSession(version));
     $("modalTitle").append(el("small","",t("Current version {version} · Windows x64",s.release)));
     panel.tabIndex=-1;
     panel.focus({preventScroll:true});
@@ -208,7 +221,7 @@ const updates=(()=>{
       return;
     }
     closeModal(false);
-    remember(version,false);
+    closeForSession(version);
     show(t("Download opened in your browser"),[
       info(t("Open GCX-Setup-{version}.exe from your browser’s downloads and confirm installation.",{version})),
       info(t("After installation, go to Settings → Version & updates to restart GCX.")),
