@@ -17,7 +17,8 @@ from .adapters import (GeminiBusy, NOT_TASK, SAVED_CHAT_MISSING, TASK_ATTACHMENT
 from .codex_model import cli_default, session_model
 from .execution import model_catalog
 from .instance import ProjectLock
-from . import installation, onboarding, storage, vision, viewports
+from .maintenance import Maintenance
+from . import installation, onboarding, storage, updater, vision, viewports
 from .outputs import MAX_FILES, open_output, original_prompt, public_result, task_files
 from .presentation import as_events, english
 from .previews import task_images
@@ -985,6 +986,8 @@ class Console:
     def __init__(self, workspace, home=DATA):
         self.home = Path(home)
         self.release = installation.Release()
+        self.maintenance = Maintenance(self)
+        self.updates = updater.Checker(self.home, self.release.version or updater.source_version(ROOT))
         self.projects = {}
         self.current = None
         self.picked = None
@@ -1052,7 +1055,7 @@ class Console:
             self.file_request[-1].cancel()
             self.file_request = None
         self.picked = None
-        if self.automatic and not project.disconnected_by_user:
+        if self.automatic and not project.disconnected_by_user and not self.maintenance.restored:
             # Clicking the project name carries no explicit mode. A saved
             # work binding still needs to recover after a failed switch.
             bound_work = not project.chat_mode and s.get("task_mode") and task_chat_url(s["chat"])
@@ -1071,6 +1074,8 @@ class Console:
                 project.store.link(project.note)
 
     def startup(self):
+        if self.maintenance.restored:
+            return
         self.current.startup(open_chat=self.automatic and not self.current.started)
 
     def storage_command(self,cmd,args):
@@ -1106,6 +1111,11 @@ class Console:
 
     def handle(self, args):
         cmd = args["cmd"]
+        if cmd == "maintenance":
+            self.maintenance.handle(args)
+            return
+        if self.maintenance.restart:
+            return
         if cmd == "setup":
             if args.get("path") != self.store.path:
                 raise ValueError("The selected project changed. Please check the folder.")
@@ -1117,8 +1127,12 @@ class Console:
         elif cmd in ("storageInfo","storageOpen","storagePicked","storageDefault","storageCache",
                    "storageLimit","storageBackup","storageCommit"):
             self.storage_command(cmd,args)
-        elif cmd=="maintenance":
-            self.release.open(args.get("action"))
+        elif cmd=="checkUpdate":
+            self.updates.start(manual=args.get("manual") is True)
+        elif cmd=="downloadUpdate":
+            current = self.release.info().get("current") if self.release.version else None
+            ready = current and current != self.release.version
+            self.emit("updateDownload", opened=not ready and self.updates.download(args.get("version")))
         elif cmd=="refreshUsage":
             self.usage.refresh(manual=True)
         elif cmd=="autoUsage":
@@ -1291,7 +1305,9 @@ class Console:
             result["storageNotice"]=self.storage_notice
             self.storage_notice=""
         if self.release.version:
-            result["release"] = self.release.info()
+            result["release"] = self.maintenance.view()
+        elif self.updates.version:
+            result["release"] = dict(version=self.updates.version, source=True)
         result["autoConnectEnabled"] = self.automatic and not self.current.disconnected_by_user
         watch = self.router.live_outputs
         if (watch and result["phase"]=="running" and watch.job==result["job"]
@@ -1315,6 +1331,8 @@ class Console:
                                or (p in self.scheduler.admitted and owner and owner is not p
                                    and s["phase"] in {"queued","report"}))
                 item.update(waitingDesktop=waiting,
+                            restartActive=bool(p.chat_turn or queue_ready(s) or s["phase"] in {"running","sending"}
+                                               or (s["phase"] not in FINAL and not s["paused"])),
                             waitingForProject=owner.name if waiting and owner and owner is not p else "")
                 if p is self.current:
                     result.update(waitingDesktop=waiting, waitingForProject=item["waitingForProject"])
@@ -1344,6 +1362,10 @@ class Console:
 
     def pulse(self):
         setup_changed = self.setup.poll(self)
+        build_changed = self.maintenance.poll_build()
+        update = self.updates.poll()
+        if update:
+            self.emit("updateResult", **update)
         if self.file_request and self.file_request[-1].done():
             project,job,request,future = self.file_request
             self.file_request = None
@@ -1363,16 +1385,19 @@ class Console:
                 changed = True
             if p.suspend_idle_retry(p is self.current):
                 changed = True
+        if self.maintenance.restart:
+            return self.maintenance.advance() or changed
         if not changed:
             self.scheduler.schedule(self.current,self.states())
         # Give connections and messages priority. Codex quota is independent.
         if self.setup.phase not in ("checking", "welcome"):
             self.usage.refresh(desktop_busy=bool(self.current.watch_reason and not self.current.chat_mode)
                                or self.scheduler.desktop_busy(self.projects.values()))
-        return changed or setup_changed
+        return changed or setup_changed or build_changed
 
     def can_close(self):
-        if self.setup.action == "install":
+        if (self.setup.action == "install" or self.maintenance.worker
+                or (self.maintenance.restart and not self.maintenance.relaunch)):
             return False
         if any(p.chat_turn or s["phase"] in {"running","sending"} or (p.pending and p.pending[0] in {"bind","codex"})
                for p,s in self.states().items()):
@@ -1398,6 +1423,10 @@ class Console:
 def run(workspace=None, *, verify_test=None, resume_chat=False, show_task=None):
     with storage.access(DATA):
         console = _run(workspace, verify_test, resume_chat, show_task)
+    if console.maintenance.relaunch:
+        # The next version must acquire the project locks and the WebView profile itself.
+        console.maintenance.launch()
+        return
     if console.storage_change:
         # The native window, WebView profile, SQLite observer and project locks
         # must all be released before the storage root can change.
@@ -1431,6 +1460,7 @@ def _run(workspace, verify_test, resume_chat, show_task):
     console = Console(workspace)
     console.start_in_tray = start_in_tray
     try:
+        console.maintenance.restore(os.environ.pop("GCX_REOPEN", ""))
         if show_task:
             console.initial_task = (console.store.path,show_task)
             console.current.history_thread = show_task

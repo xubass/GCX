@@ -30,6 +30,11 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def progress(stage, version):
+    if os.environ.get("GCX_LOCAL_CURRENT"):
+        print("GCX_STAGE", stage, version, flush=True)
+
+
 def inputs():
     yield from (ROOT / name for name in ("console.pyw", "gcxctl.py", "gcx_dispatch.py"))
     # Only the reviewed runtime files, never a developer's skill or account directory.
@@ -162,6 +167,7 @@ def build_app(directory, version, source_hash, trial):
     compile_exe(bundle / "GCX.exe", version, identity, trial)
     manifest = {f.relative_to(bundle).as_posix(): digest(f) for f in sorted(bundle.rglob("*")) if f.is_file()}
     (bundle / "files.json").write_text(json.dumps(manifest, sort_keys=True), "utf-8")
+    progress("verify", version)
     subprocess.run([bundle / "runtime/python.exe", "-B", "-X", "utf8", bundle / "verify.py"], cwd=bundle, check=True)
     archive = directory / "gcx.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
@@ -192,6 +198,7 @@ def main():
     out.mkdir(exist_ok=True, parents=True)
     source_hash = fingerprint()
     version = select_version(base, source_hash, args.version)
+    progress("pack", version)
     print(f"正在打包 GCX {version} …", flush=True)
     with tempfile.TemporaryDirectory(prefix="publish-", dir=BUILD) as directory:
         exe = build_app(Path(directory), version, source_hash, args.trial)
@@ -211,13 +218,14 @@ def main():
             pending.unlink(missing_ok=True)
     print(setup, flush=True)
     if args.install:
+        progress("install", version)
         command = [setup, "--local", ROOT, Path(sys.executable).resolve()]
         if args.quiet:
             command.append("--quiet")
         result = subprocess.run(command, cwd=out, capture_output=True, encoding="utf-8", errors="replace")
         if result.returncode:
             raise SystemExit(result.stderr.strip() or "安装中止，原有版本和数据已保留。")
-        print("GCX " + version + " 已就绪。请从系统托盘退出 GCX，再重新打开。")
+        print("GCX " + version + " 已就绪。请在“设置 → 版本与更新”中重启 GCX。旧版请从托盘退出后重新打开。")
 
 
 if __name__ == "__main__":

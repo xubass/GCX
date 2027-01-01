@@ -69,6 +69,20 @@ def exercise(test):
     assert (backup/"recent.txt").read_bytes()==(home/"recent.txt").read_bytes()
     print("PASS initial install and SQLite, recent project and draft backups", flush=True)
     run(release()/"runtime/python.exe", "-B", "-X", "utf8", "-c", """
+import sys
+from gcx import installation, updater
+installed = installation.Release()
+assert installed.version == installed.info()["current"] == sys.argv[1]
+for file in ("ui/updates.js", "ui/updates.css", "ui/local-update.js", "ui/local-update.css", "gcx/maintenance.py"):
+    assert (installed.root/file).is_file()
+new = sys.argv[2]
+data = dict(draft=False, prerelease=False, tag_name="v"+new,
+            assets=[dict(name="GCX-Setup-"+new+".exe", state="uploaded",
+                         browser_download_url=updater.download_url(new))])
+assert updater.parse_release(data, installed.version)["status"] == "available"
+""", baseline, upgrade)
+    print("PASS packaged update check and dialog assets", flush=True)
+    run(release()/"runtime/python.exe", "-B", "-X", "utf8", "-c", """
 import os
 from pathlib import Path
 profile=Path(os.environ["GCX_TRIAL"])/"isolated-user"
@@ -125,10 +139,72 @@ assert "read-only" in cmd and stdin=="text" and not env
             assert "使用中" in run(maintenance, "--uninstall", "--quiet", success=False)
         finally:
             running.stdin.close()
-    # Exercise the same packaged command as the Settings button.
-    run(release()/"GCX.exe", "--publish", "--quiet")
+    # Drive the actual packaged Settings worker and consume its native progress
+    # pipe. Both installed runtimes use the trial directory, with no live AI.
+    run(launcher, "--rollback", "--quiet")
+    assert release() == first_dir
+    marker = run(first_dir/"runtime/python.exe", "-B", "-X", "utf8", "-c", """
+import json,os,sys,time
+from pathlib import Path
+from gcx.gui import Console
+from gcx.state import enqueue, queue_followup
+work=Path(os.environ["GCX_TRIAL"])/"测试项目"
+work.mkdir()
+c=Console(work)
+m=c.maintenance
+messages=[]
+c.emit=lambda kind,**data:messages.append(data)
+def send(action,**args):c.handle(dict(cmd="maintenance",action=action,**args))
+try:
+    send("publish")
+    send("confirmPublish",token=messages[-1]["token"])
+    assert m.worker, messages
+    stages=[]
+    while m.worker:
+        m.poll_build()
+        if not stages or stages[-1]!=m.build["stage"]:
+            stages.append(m.build["stage"])
+        if len(stages)==1 and not c.store.read()["job"]:
+            with c.store.update() as s:
+                enqueue(s,"打包中提交的任务","console")
+                queue_followup(s,"打包中排队的任务")
+                s.update(step=4,phase="report",payload="保存这条回执",payload_source="codex")
+        time.sleep(.02)
+    assert stages==["pack","verify","install","ready"],(stages,m.build)
+    assert m.build["version"]==sys.argv[1] and c.store.read()["step"]==4
+    send("restart",version=sys.argv[1])
+    assert messages[-1]["event"]=="pause" and not c.store.read()["paused"], messages
+    send("confirmRestart",version=sys.argv[1],token=messages[-1]["token"])
+    for i in range(400):
+        c.pulse()
+        if m.relaunch or not m.restart:break
+        time.sleep(.02)
+    assert m.relaunch and c.store.read()["paused"], messages
+    print(m.relaunch)
+finally:
+    c.close()
+""", upgrade).strip()
     assert active()["Current"]==second["Current"]
-    print("PASS local one-click publish and same-version install", flush=True)
+    assert json.loads(marker)[0] == second["Current"]
+    env["GCX_REOPEN"] = marker
+    run(release()/"runtime/python.exe","-B","-X","utf8","-c","""
+from gcx import gui
+def check(c):
+    c.startup()
+    assert not c.current.pending
+    assert c.maintenance.restored["projects"][0]["step"]==4
+    s=c.store.read()
+    assert s["paused"] and s["payload"]=="保存这条回执" and s["queue"][0]["text"]=="打包中排队的任务"
+    c.automatic=False
+    c.handle(dict(cmd="maintenance",action="continueProject",project=c.store.path))
+    now=c.store.read()
+    assert not now["paused"] and now["phase"]=="report" and now["job"]==s["job"]
+    assert now["queue"]==s["queue"] and len(c.store.events())>=3
+gui.main_loop=check
+gui.run()
+""")
+    del env["GCX_REOPEN"]
+    print("PASS local background publish, live progress, safe pause and resume in the new runtime", flush=True)
 
     # Test both real subprocess boundaries with fixture scripts instead of a live AI call.
     profile = test/"fixture"

@@ -1,0 +1,57 @@
+#modal:has(#localUpdate){width:min(484px,94vw);padding:22px 24px}
+#modal:has(#localUpdate) .modal-head{
+  position:relative;justify-content:flex-start;gap:14px;padding-bottom:18px;
+  border-bottom:1px solid var(--edge);margin-bottom:18px
+}
+#modal:has(#localUpdate) .modal-head::before{
+  content:"";width:44px;height:44px;flex:none;background:url(gcx.svg) center/contain no-repeat
+}
+#modal:has(#localUpdate:is([data-screen=ready],[data-screen=finished])) .modal-head::after{
+  content:"✓";display:grid;place-items:center;position:absolute;left:29px;top:30px;
+  font:700 12px/1 system-ui;width:18px;height:18px;border:2px solid var(--panel);
+  background:var(--ok);color:var(--panel);border-radius:50%
+}
+#modal:has(#localUpdate) .modal-head button{margin:-5px -6px 0 auto;align-self:flex-start}
+#modal:has(#localUpdate:is([data-screen=saving],[data-screen=checking])) [data-do=dismiss]{display:none}
+#modal:has(#localUpdate) #modalTitle{font-weight:600;letter-spacing:normal;line-height:1.4}
+#modal:has(#localUpdate) #modalTitle small{display:block;font-size:12.5px;color:var(--sub);margin-top:4px;font-weight:400}
+#modal:has(#localUpdate) #modalFoot{gap:10px;padding-top:21px}
+#modal:has(#localUpdate) #modalFoot button{min-height:35px;padding-inline:15px;gap:7px}
+#modal:has(#localUpdate) #modalFoot svg{width:15px;height:15px}
+#modal:has(#localUpdate) #modalFoot .local-details{margin-right:auto;color:var(--sub);font-size:13px;margin-left:-10px}
+#localUpdate{line-height:1.7;overflow-wrap:anywhere}
+#localUpdate:focus{outline:none}
+#localUpdate .local-source{padding:10px 12px;border-radius:10px;background:var(--inset);font-size:13px;user-select:text}
+.local-note{display:flex;align-items:flex-start;gap:9px;font-size:13px;color:var(--sub)}
+.local-note svg{width:17px;height:17px;color:var(--ok);margin-top:2px;flex:none}
+.local-note.warning,.local-note.error{color:var(--warn);background:color-mix(in srgb,currentColor 8%,transparent);border-radius:10px;padding:10px 12px}
+.local-note.warning svg,.local-note.error svg,.local-note.busy svg{color:inherit}
+.local-note.error{color:var(--danger);white-space:pre-wrap;user-select:text;margin-bottom:14px}
+.local-note.busy{color:var(--fg);font-size:14px}
+.local-projects{padding:0 14px;border:1px solid var(--edge);background:var(--inset);border-radius:12px;margin-bottom:15px}
+.local-projects:last-child{margin-bottom:0}
+.local-project{display:flex;align-items:center;gap:12px;color:var(--sub);padding:11px 0}
+.local-project+.local-project{border-top:1px solid var(--edge)}
+.local-project div{flex:1;min-width:0}
+.local-project strong,.local-project small{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.local-project strong{font-size:14px;color:var(--fg);font-weight:550}
+.local-project small{font-size:12.5px}
+.local-project .secondary{font-size:12.5px;min-height:29px;padding:4px 12px}
+.local-project .local-ok{color:var(--ok)}
+.local-stages{display:grid;grid-template-columns:1fr 1fr 1fr;gap:7px;margin:2px 0 18px}
+.local-stages div{color:var(--sub);font-size:12.5px;line-height:1.5}
+.local-stages div::before{content:"";display:block;height:5px;border-radius:4px;background:var(--border);margin-bottom:9px}
+.local-stages .complete::before{background:var(--ok)}
+.local-stages .current::before{background:var(--link)}
+.local-stages span{display:flex;gap:5px;align-items:center}
+.local-stages .current{color:var(--fg);font-weight:550}
+.local-stages svg{width:14px;height:14px;color:var(--link)}
+.local-stages .complete svg{color:var(--ok)}
+@media(max-width:460px){
+  #modal:has(#localUpdate){padding:17px}
+  #modal:has(#localUpdate) .modal-head{gap:11px;margin-bottom:14px;padding-bottom:14px}
+  #modal:has(#localUpdate) #modalTitle{font-size:16px}
+  #modal:has(#localUpdate) #modalFoot button{padding-inline:11px}
+  #modal:has(#localUpdate) #modalFoot{gap:7px}
+  .local-stages div{font-size:12px}
+}

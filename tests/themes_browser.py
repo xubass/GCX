@@ -271,15 +271,16 @@ def exercise(browser, language, width, height):
     page.click("[data-do=settings]")
     page.click("#settings-tab-updates")
     assert "1.0.0" in page.inner_text("#modalBody")
-    assert page.locator("#settings-updates .secondary").count()==2
+    assert page.locator("#checkUpdate").is_visible()
+    assert page.locator("#installActions .secondary").count()==2
     if "--screenshots" in sys.argv:
         page.locator("#modal").screenshot(path=str(ROOT/".build"/f"release-{language}-{width}.png"))
-    page.locator("#settings-updates .secondary").first.click()
+    page.locator("#installActions .secondary").first.click()
     assert page.evaluate("messages.at(-1).action")=="publish"
     assert page.input_value("#entry")==draft
     page.click("[data-do=settings]")
     page.click("#settings-tab-updates")
-    page.locator("#settings-updates .secondary").last.click()
+    page.locator("#installActions .secondary").last.click()
     assert page.evaluate("messages.at(-1).action")=="rollback"
     page.evaluate("deliver({type:'closeRequest'})")
     assert page.evaluate("messages.at(-1).cmd")=="showWindow"

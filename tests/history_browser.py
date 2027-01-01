@@ -39,9 +39,11 @@ def exercise(browser,lang,width,height):
     marks=rail.locator("button")
     preview=page.locator("#turnPreview")
     thread=page.locator("#thread")
-    def check_center():
+    def wait_for_layout():
         # Wait for the composer and the history ResizeObserver after a view change.
         page.evaluate("() => new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r())))")
+    def check_center():
+        wait_for_layout()
         box=rail.bounding_box()
         grip=page.locator("#railResize").bounding_box() or page.locator("#layout").bounding_box()
         pane=thread.bounding_box()
@@ -67,6 +69,7 @@ def exercise(browser,lang,width,height):
     if height>=800:
         check_center()
     else:
+        wait_for_layout()
         assert rail.bounding_box()["y"]+rail.bounding_box()["height"]<=page.locator("#center").bounding_box()["y"]
     page.click("#growEntry")
     page.fill("#entry","keep my draft")

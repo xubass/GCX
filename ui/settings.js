@@ -67,6 +67,7 @@ function languagePicker() {
       post("theme",windowStyle());
       $("modalTitle").textContent=t("Settings");
       $("modalBody").replaceChildren(settingsView());
+      updates.refresh();
       $("modalBody").querySelector("button[lang][aria-pressed=true]").focus();
     });
     choice.lang = code;
@@ -181,6 +182,8 @@ function unsentDrafts(){
   return entry.value.trim()||workText.trim()||chatDrafts.size||taskDrafts.size||replyDrafts.size||collaboration.hasDraft();
 }
 function requestExit() {
+  if(s?.release?.restart)return;
+  if(localUpdate.building())return localUpdate.progress();
   if(modal.open)closeModal();
   if(unsentDrafts()||s?.active||s?.backgroundActive){
     post("showWindow");
@@ -255,6 +258,7 @@ function settingsView() {
         post("autoUsage",{enabled:cb.checked});
         drawUsage();
       }
+      if(key==="autoUpdates"||key==="updatePrompts")updates.preference(key);
       updateComposer();
     };
     row.append(label,cb);
@@ -299,7 +303,7 @@ function settingsView() {
   storage.id="storageControls";
   storage.setAttribute("aria-live","polite");
   application.push(["storage",t("Data & storage"),"files",[storage]]);
-  if(s.release){
+  if(s.release&&!s.release.source){
     application.push(["startup",t("Startup & tray"),"panels-top-left",[
       startupControl("startup",t("Start GCX at sign-in"),t("Run GCX automatically when you sign in to Windows.")),
       startupControl("hideOnStartup",t("Hide the main window at startup"),t("Start in the background only at Windows sign-in.")),
@@ -308,31 +312,48 @@ function settingsView() {
       startupControl("showTrayIcon",t("Show the system tray icon"),t("Click to open GCX or right-click to quit.")),
       pair(t("Quit GCX"),t("Stop running in the background. Saved history is kept."),null,btn(t("Quit"),"secondary",requestExit))
     ]]);
-    application.push(["updates",t("Version and updates"),"refresh-cw",releaseRows()]);
   }
+  if(s.release)application.push(["updates",t("Version and updates"),"refresh-cw",releaseRows(setting)]);
   return settingsLayout([[t("Preferences"),preferences],[t("Application"),application]]);
 }
 
-function releaseRows(){
+function releaseRows(setting){
   const r=s.release;
-  const rows=[pair("GCX "+r.version,t("Windows · Local installation"),"monitor")];
+  const rows=[...updates.controls()];
+  if(r.source){
+    rows.push(info(t("Running from source. Downloading an installer does not change this checkout."),"small"));
+    return rows;
+  }
+  const actions=el("div");
+  actions.id="installActions";
+  actions.append(...installationRows());
+  rows.push(setting(t("Automatically check for updates"),t("Check GitHub on startup and every 12 hours."),"autoUpdates","gcxAutoUpdates"),
+    setting(t("Show new version alerts"),t("Show release notes when GCX is idle."),"updatePrompts","gcxUpdatePrompts"),
+    actions, info(t("GCX backs up your database before changing versions. Open tasks keep running."),"small"));
+  return rows;
+}
+function installationRows(){
+  const r=s.release,rows=[];
   const action=(label,name)=>btn(label,"secondary",()=>{closeModal();post("maintenance",{action:name})});
-  if(r.current && r.current!==r.version){
+  if(localUpdate.building()){
+    rows.push(pair(localUpdate.status(),t("Running in the background. You can keep working."),"loader-circle",
+      btn(t("View progress"),"secondary",()=>localUpdate.progress())));
+    return rows;
+  } else if(r.current && r.current!==r.version){
     rows.push(pair(t("Version {version} is ready",{version:r.current}),
-      t("Quit GCX from Startup & tray and reopen it when you are ready."),"check"));
+      t("Restart when you are ready. No need to install again."),"check",
+      btn(t("Restart and update"),"primary",()=>localUpdate.restart(r.current))));
   } else if(r.local){
-    rows.push(pair(t("Local update"),t("Build and install your latest code. Changes take effect next time you open GCX."),
+    rows.push(pair(t("Local update"),t("Build and verify local changes in the background. Choose when to restart."),
       null,action(t("Update"),"publish")));
-  } else {
-    rows.push(info(t("Run the new GCX installer to update this copy."),"small"));
   }
   if(r.previous)rows.push(pair(t("Previous version {version}",{version:r.previous}),
     t("Switch versions and keep your latest history."),null,action(t("Roll back"),"rollback")));
-  rows.push(info(t("GCX backs up your database before changing versions. Open tasks keep running."),"small"));
   return rows;
 }
 function settings(){
   show(t("Settings"),[settingsView()]);
+  updates.refresh();
 }
 
 function storageSize(bytes){

@@ -159,7 +159,7 @@ class Scheduler:
         if p.pending:
             p.poll_key=(state["job"],state["phase"])
 
-    def _schedule_desktop(self, current, states, now):
+    def _schedule_desktop(self, current, states, now, *, draining=False):
         if self.work_check:
             project, state, future = self.work_check
             if future.done():
@@ -198,7 +198,7 @@ class Scheduler:
             p = self.owner
             if p.pending and p.pending[1] is not None and p.pending[0] in DESKTOP_CALLS:
                 return
-            if p.linked and not p.pending and (states[p]["phase"]=="waiting" or p.await_status):
+            if p.linked and not p.pending and (states[p]["phase"]=="waiting" or (p.await_status and not draining)):
                 if now>=p.next_tick:
                     self._tick(p, states[p])
                 return
@@ -206,6 +206,17 @@ class Scheduler:
             self.client.close()
             # Yield at least one event-loop iteration before re-acquiring.
             # Another console may already be queued on this desktop.
+            return
+
+        if draining:
+            # Collect replies to existing requests. Never admit a new work step,
+            # send a receipt or run a queued connection while preparing to exit.
+            for p, state in states.items():
+                if p.linked and state["phase"]=="waiting" and not p.pending:
+                    if now>=p.next_tick:
+                        self._tick(p, state)
+                    return
+            self._schedule_chat(states)
             return
 
         # Recovered turns take priority over switching the desktop to a new chat.
@@ -234,16 +245,7 @@ class Scheduler:
                 return
         # Ordinary replies use the same exclusive desktop lease but no Codex
         # slot. A running work step may finish while a chat is on screen.
-        for p in states:
-            if not p.chat_turn:
-                continue
-            if not self.client.acquire():
-                return
-            self.client.identify(self.identity)
-            self.last=None
-            future=self.desktop.submit(p.converse)
-            self.chat_active=p,future
-            future.add_done_callback(lambda _: self.wake())
+        if self._schedule_chat(states):
             return
         # Observers run last, off the controller thread, without a Codex slot.
         if current.chat_mode and current.started and not current.pending and now>=self.next_chat_check:
@@ -264,6 +266,27 @@ class Scheduler:
                 and current not in self.waiting and states[current]["phase"] not in {"run","running"}
                 and not holding_instructions(states[current])):
             self._tick(current, states[current], passive=True)
+
+    def _schedule_chat(self, states):
+        for p in states:
+            if not p.chat_turn:
+                continue
+            if self.client.acquire():
+                self.client.identify(self.identity)
+                self.last=None
+                future=self.desktop.submit(p.converse)
+                self.chat_active=p,future
+                future.add_done_callback(lambda _: self.wake())
+            return True
+        return False
+
+    def drain(self, current, states):
+        self._schedule_desktop(current, states, time.monotonic(), draining=True)
+        return (self.work_check or self.chat_check or self.chat_active or self.cleanup or
+                any(p.chat_turn or (p.pending and p.pending[1] is not None)
+                    or state["phase"] in {"running","sending"}
+                    or (state["phase"]=="waiting" and p.linked and not p.pending)
+                    for p,state in states.items()))
 
     def schedule(self, current, states):
         if self.stopping:

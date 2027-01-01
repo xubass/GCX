@@ -184,7 +184,7 @@ def _run_window(console,host,attempt):
                             # A startup shortcut to a task or an existing queue should
                             # always go straight to the project, even on a new profile.
                             state = console.store.read()
-                            if (msg.get("checkSetup") is True and not console.initial_task
+                            if (msg.get("checkSetup") is True and not console.initial_task and not console.maintenance.restored
                                     and state["phase"] == "idle" and not state.get("queue")):
                                 console.setup.begin(console)
                             elif console.automatic:
@@ -205,6 +205,9 @@ def _run_window(console,host,attempt):
                     # connect to Gemini, or touch an outstanding reply.
                     continue
                 changed = console.pulse()
+                if console.maintenance.relaunch:
+                    write("!close")
+                    break
                 if changed and commands.empty():
                     # Give a ready follow-up its scheduling pass immediately.
                     commands.put("")

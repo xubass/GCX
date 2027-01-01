@@ -2,7 +2,6 @@
 // the running release. A version can be staged without closing live projects.
 using System;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -108,7 +107,7 @@ static class Windows
     {
         return new ProcessStartInfo(exe, arguments) { WorkingDirectory=cwd, UseShellExecute=false, CreateNoWindow=true };
     }
-    static string Run(string exe, string arguments, string cwd)
+    static string Run(string exe, string arguments, string cwd, bool progress = false)
     {
         var start = Command(exe, arguments, cwd);
         start.RedirectStandardOutput = start.RedirectStandardError = true;
@@ -116,7 +115,14 @@ static class Windows
         using (var process = Process.Start(start))
         {
             var errors = process.StandardError.ReadToEndAsync();
-            string output = process.StandardOutput.ReadToEnd();
+            string output = "";
+            if (progress)
+            {
+                string line;
+                while ((line = process.StandardOutput.ReadLine()) != null)
+                    if (line.StartsWith("GCX_STAGE ", StringComparison.Ordinal)) Report(line);
+            }
+            else output = process.StandardOutput.ReadToEnd();
             process.WaitForExit();
             string detail = errors.Result.Trim();
             if (process.ExitCode != 0)
@@ -405,6 +411,11 @@ static class Windows
     static void Publish()
     {
         State state = Read();
+        if (quiet && Environment.GetEnvironmentVariable("GCX_LOCAL_CURRENT") != null &&
+            (state.Current != Environment.GetEnvironmentVariable("GCX_LOCAL_CURRENT") ||
+             state.Source != Environment.GetEnvironmentVariable("GCX_LOCAL_SOURCE") ||
+             state.Python != Environment.GetEnvironmentVariable("GCX_LOCAL_PYTHON")))
+            throw new IOException("本地更新配置已改变，请重新确认开发目录。");
         if (String.IsNullOrEmpty(state.Source) || String.IsNullOrEmpty(state.Python))
             throw new IOException("请从开发目录运行“一键更新 GCX.cmd”。");
         string script = Path.Combine(state.Source, "release", "publish.py");
@@ -412,31 +423,16 @@ static class Windows
             throw new IOException("开发目录或 Python 已移动。请在新的开发目录运行“一键更新 GCX.cmd”。");
         if (!quiet && !Confirm("将运行以下本地脚本，打包并安装开发目录中的代码。\n\n" + script +
             "\n\n请确认你信任该目录中的改动。窗口和任务将继续运行。")) return;
-        // Do not hold the installation mutex or the root launcher during the build.
-        using (var progress = new Form())
-        {
-            if (!quiet)
-            {
-                progress.Text = "GCX";
-                progress.StartPosition = FormStartPosition.CenterScreen;
-                progress.ClientSize = new Size(398, 108);
-                progress.FormBorderStyle = FormBorderStyle.FixedDialog;
-                progress.ControlBox = false;
-                progress.Controls.Add(new Label { Text="正在打包和验证本机更新，请稍候…", Left=24, Top=22, AutoSize=true });
-                progress.Controls.Add(new ProgressBar { Style=ProgressBarStyle.Marquee, Left=24, Top=56, Width=350, Height=10 });
-                progress.Show();
-            }
-            string options = "-B -I -X utf8 " + Quote(script) + " --install --quiet";
+        // The requesting GCX window owns the progress UI. Keep this worker off
+        // the installation mutex and out of the way of the stable launcher.
+        string options = "-B -I -X utf8 " + Quote(script) + " --install --quiet";
 #if TRIAL
-            options += " --trial";
+        options += " --trial";
 #endif
-            var job = System.Threading.Tasks.Task.Run(() => Run(state.Python, options, state.Source));
-            while (!job.IsCompleted) { Application.DoEvents(); Thread.Sleep(60); }
-            job.GetAwaiter().GetResult();
-        }
+        Run(state.Python, options, state.Source, quiet);
         var result = Read();
         Report(result.Current == state.Current ? "源码没有变化，当前已是 GCX " + VersionOf(result.Current) + "。" :
-            "GCX " + VersionOf(result.Current) + " 已就绪。请在任务结束后右键托盘图标，选择“退出 GCX”，再重新打开。");
+            "GCX " + VersionOf(result.Current) + " 已就绪。请在“设置 → 版本与更新”中重启 GCX。");
     }
 
     static void Uninstall()

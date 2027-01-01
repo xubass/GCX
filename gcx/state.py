@@ -6,7 +6,7 @@ import os
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -344,9 +344,11 @@ class Store:
         return json.loads(row[0]) if row else empty()
 
     @contextmanager
-    def update(self):
-        with closing(self.connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
+    def update(self, *, connection=None):
+        """Use a caller-owned transaction when pausing several projects together."""
+        with (closing(self.connect()) if connection is None else nullcontext(connection)) as db:
+            if connection is None:
+                db.execute("BEGIN IMMEDIATE")
             s = self.load(db)
             original = s.copy()
             memory_upgrade.upgrade(self,db,s)
@@ -384,7 +386,8 @@ class Store:
                     if outputs:
                         db.execute("INSERT INTO execution_outputs VALUES(?,?)",
                                    (row.lastrowid,json.dumps(outputs,ensure_ascii=False)))
-            db.commit()
+            if connection is None:
+                db.commit()
 
     @staticmethod
     def _batches(s):

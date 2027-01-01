@@ -48,6 +48,8 @@ const prefs = {
   showTasks: localStorage.getItem("showTasks")!=="false",
   autoConnect: localStorage.getItem("gcxAutoConnect")!=="0",
   autoUsage: localStorage.getItem("gcxAutoUsage")!=="0",
+  autoUpdates: localStorage.getItem("gcxAutoUpdates")!=="0",
+  updatePrompts: localStorage.getItem("gcxUpdatePrompts")!=="0",
   enter: localStorage.getItem("sendWithEnter")!=="0",
   limit: savedLimit==="auto"?"auto":manualLimit,
   manualLimit,
@@ -74,6 +76,7 @@ function toast(msg) {
   toastTimer=setTimeout(()=>node.hidden=true,3500);
 }
 function closeModal(cancel=true) {
+  if(cancel && localUpdate.holdOpen())return;
   const f=dialogCancel;
   dialogCancel=null;
   modal.close();
@@ -1782,6 +1785,8 @@ function update(data) {
   if(projectChanged && !entry.disabled)entry.focus();
   if(switched&&entry.value)toast(t("Unsent draft restored"));
   onboarding.sync();
+  updates.sync();
+  localUpdate.sync();
 }
 function receive({data}) {
   if(collaboration.receive(data))return;
@@ -1859,6 +1864,9 @@ function receive({data}) {
       break;
     case "closeRequest":requestExit();break;
     case "startup":syncStartup(data);break;
+    case "updateResult":updates.result(data);break;
+    case "maintenance":localUpdate.receive(data);break;
+    case "updateDownload":updates.downloaded(data.opened);break;
     case "storageInfo":showStorage(data);break;
     case "storageConfirm":confirmStorage(data);break;
   }

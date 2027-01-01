@@ -2,11 +2,11 @@
 
 **GCX 是一款 Windows 桌面编程助手。** 选一个本地项目，用中文说出需求。Gemini 制定方案，Codex 按你的授权检查或修改代码，最后由 Gemini 根据执行报告核对结果。
 
-## [⬇️ 下载 GCX 1.0.33 安装包](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe)
+## [⬇️ 下载 GCX 1.0.35 安装包](https://github.com/xubass/GCX/releases/download/v1.0.35/GCX-Setup-1.0.35.exe)
 
-**Windows 64 位（x64） · 16.8 MiB**
+**Windows 64 位（x64） · 16.9 MiB**
 
-只需下载这一个文件。双击 `GCX-Setup-1.0.33.exe` 完成安装，然后从桌面或开始菜单打开 **GCX**。
+只需下载这一个文件。双击 `GCX-Setup-1.0.35.exe` 完成安装，然后从桌面或开始菜单打开 **GCX**。
 
 ## GCX 能帮你做什么
 
@@ -65,33 +65,33 @@
 <details>
 <summary>版本说明、源码与开发指南</summary>
 
-[查看 1.0.33 发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.33) · [下载对应源码（ZIP）](https://github.com/xubass/GCX/archive/refs/tags/v1.0.33.zip) · [开发与命令行](docs/development.md)
+[查看 1.0.35 发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.35) · [下载对应源码（ZIP）](https://github.com/xubass/GCX/archive/refs/tags/v1.0.35.zip) · [开发与命令行](docs/development.md)
 
-安装版对应 [`v1.0.33` 标签](https://github.com/xubass/GCX/tree/v1.0.33)。仓库根目录的 `GCX.exe` 是开发版启动器，运行前请按[开发指南](docs/development.md#从源码启动)配置环境。
+安装版对应 [`v1.0.35` 标签](https://github.com/xubass/GCX/tree/v1.0.35)。仓库根目录的 `GCX.exe` 是开发版启动器，运行前请按[开发指南](docs/development.md#从源码启动)配置环境。
 
 </details>
 
 <details>
 <summary>文件校验与构建指纹（可选）</summary>
 
-**安装包 SHA-256** · [下载校验文件](https://github.com/xubass/GCX/releases/download/v1.0.33/GCX-Setup-1.0.33.exe.sha256)
+**安装包 SHA-256** · [下载校验文件](https://github.com/xubass/GCX/releases/download/v1.0.35/GCX-Setup-1.0.35.exe.sha256)
 
 在安装包所在目录打开 PowerShell，运行以下命令，将输出与下方校验值比较，忽略字母大小写。若不一致，请勿运行该文件。
 
 ```powershell
-(Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.33.exe").Hash
+(Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.35.exe").Hash
 ```
 
 ```text
-e60ea9cdff40b732c9e23a42ee08f5af1e07787f03bba9d94a5706b26f0a5f6a
+9d873f6ed36b9ecbf30b529cb5bddbe89c3f3b26ccc6ae74de7650f7283646fa
 ```
 
-**源码构建指纹** · [核对 1.0.33 构建指纹](https://github.com/xubass/GCX/blob/v1.0.33/docs/development.md#核对-1033-构建指纹)
+**源码构建指纹** · [核对 1.0.35 构建指纹](https://github.com/xubass/GCX/blob/v1.0.35/docs/development.md#核对-1035-构建指纹)
 
 此值对应安装包内 `release.json` 的 `sourceHash`，用于核对构建所用的源码。
 
 ```text
-928cccdc6e1279ab065394fab06eb6de6c9a0bde8d5017475747af6d65d20087
+6a05316c01ff1a115e4d7b6796efce97b29de352031d1aa46bb8e8544ffb49a7
 ```
 
 </details>
