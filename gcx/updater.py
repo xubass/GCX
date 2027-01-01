@@ -1,25 +1,42 @@
-"""Read public GCX release metadata. Only the user's browser downloads installers."""
+"""Check public GCX releases and fetch only the official, selected Windows package."""
 from __future__ import annotations
 
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
+from dataclasses import dataclass
 from http.client import HTTPException
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
 import threading
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 LATEST = "https://api.github.com/repos/xubass/GCX/releases/latest"
 DOWNLOAD = "https://github.com/xubass/GCX/releases/download"
 MAX_RESPONSE = 512 * 1024
+MAX_INSTALLER = 128 * 1024 * 1024
 CACHE_SECONDS = 12 * 3600
 PART = r"(?:0|[1-9][0-9]{0,3})"
 VERSION = re.compile(rf"{PART}\.{PART}\.{PART}")
+CHANGED = "The release changed. Check for updates again."
+INVALID = "The installer did not pass verification. Nothing was installed."
+OFFLINE = "Download failed. Check the network and retry."
+LIMITED = "GitHub is limiting requests. Please try again later."
+
+
+class UpdateError(RuntimeError):
+    """Only user-facing explanations, never signed URLs, paths or response bodies."""
+
+
+@dataclass(frozen=True)
+class Asset:
+    version: str
+    size: int
+    digest: str
 
 
 def numbers(version):
@@ -85,7 +102,7 @@ def release_notes(body):
     return notes
 
 
-def parse_release(data, running):
+def _asset(data, running):
     if not isinstance(data, dict) or data.get("draft") is not False or data.get("prerelease") is not False:
         raise ValueError("Not a stable release")
     tag = data.get("tag_name")
@@ -93,20 +110,45 @@ def parse_release(data, running):
         raise ValueError("Missing version")
     version = tag[1:]
     if numbers(version) <= numbers(running):
-        return dict(status="current")
+        return None
     name = f"GCX-Setup-{version}.exe"
     assets = data.get("assets")
-    if not isinstance(assets, list) or not any(
-            isinstance(a, dict) and a.get("name") == name and a.get("state") == "uploaded"
-            and a.get("browser_download_url") == download_url(version) for a in assets):
+    if not isinstance(assets, list):
+        raise ValueError("Missing release assets")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == name]
+    if len(matches) != 1:
         raise ValueError("Missing official installer")
+    asset = matches[0]
+    size, digest = asset.get("size"), asset.get("digest")
+    if (asset.get("state") != "uploaded" or asset.get("browser_download_url") != download_url(version)
+            or type(size) is not int or not 0 < size <= MAX_INSTALLER
+            or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)):
+        raise ValueError("Invalid official installer")
+    return Asset(version, size, digest[7:])
+
+
+def parse_release(data, running):
+    asset = _asset(data, running)
+    if not asset:
+        return dict(status="current")
     body = data.get("body")
-    return dict(status="available", version=version, notes=release_notes(body if isinstance(body, str) else ""))
+    return dict(status="available", version=asset.version, size=asset.size, digest=asset.digest,
+                notes=release_notes(body if isinstance(body, str) else ""))
 
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+class _AssetRedirect(HTTPRedirectHandler):
+    """Check the destination before following GitHub's signed release CDN redirect."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = urlsplit(newurl)
+        if (dest.scheme != "https" or dest.netloc != "release-assets.githubusercontent.com"
+                or not re.fullmatch(r"/github-production-release-asset/1518261154/[A-Za-z0-9_-]+", dest.path)):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch_release():
@@ -116,6 +158,85 @@ def fetch_release():
     if len(raw) > MAX_RESPONSE:
         raise ValueError("Release metadata too large")
     return json.loads(raw.decode("utf-8"))
+
+
+class Download:
+    """A single user-requested transfer. Cancellation ends at the install boundary."""
+    def __init__(self, asset):
+        self.asset = asset
+        self._gate = threading.Lock()
+        self._cancelled = threading.Event()
+        self._installing = False
+
+    def cancel(self):
+        with self._gate:
+            if self._installing:
+                return False
+            self._cancelled.set()
+            return True
+
+    def _check_cancelled(self):
+        if self._cancelled.is_set():
+            raise CancelledError()
+
+    def begin_install(self):
+        with self._gate:
+            self._check_cancelled()
+            self._installing = True
+
+    def fetch(self, running, path, progress):
+        try:
+            self._check_cancelled()
+            # A cached offer may be shown offline. It never authorizes executing
+            # a file. Reconfirm the same release, size and hash directly with GitHub.
+            if _asset(fetch_release(), running) != self.asset:
+                raise UpdateError(CHANGED)
+            self._check_cancelled()
+            request = Request(download_url(self.asset.version), headers={"User-Agent": "GCX-Windows"})
+            with build_opener(_AssetRedirect()).open(request, timeout=15) as response:
+                length = response.headers.get("Content-Length")
+                if response.status != 200 or (length is not None and length != str(self.asset.size)):
+                    raise UpdateError(INVALID)
+                self._receive(response, path, progress)
+        except HTTPError as exc:
+            exc.close()
+            self._check_cancelled()
+            raise UpdateError(LIMITED if exc.code in (403, 429) else OFFLINE) from None
+        except (ValueError, RecursionError):
+            raise UpdateError(INVALID) from None
+        except (OSError, HTTPException):
+            self._check_cancelled()
+            raise UpdateError(OFFLINE) from None
+
+    def _receive(self, response, path, progress):
+        size = self.asset.size
+        received = 0
+        deadline = time.monotonic() + 300
+        try:
+            with path.open("xb") as stream:
+                while True:
+                    self._check_cancelled()
+                    if time.monotonic() >= deadline:
+                        raise UpdateError(OFFLINE)
+                    try:
+                        block = response.read1(128 * 1024)
+                    except (OSError, HTTPException):
+                        self._check_cancelled()
+                        raise UpdateError(OFFLINE) from None
+                    if not block:
+                        break
+                    if received + len(block) > size:
+                        raise UpdateError(INVALID)
+                    stream.write(block)
+                    before = received
+                    received += len(block)
+                    if received * 100 // size != before * 100 // size:
+                        progress(("download", self.asset.version, received))
+        except OSError:
+            raise UpdateError("Cannot save the update. Check disk space and permissions.") from None
+        if received != size:
+            raise UpdateError(INVALID)
+        self._check_cancelled()
 
 
 def _cached_offer(cache, running):
@@ -167,7 +288,7 @@ class Checker:
     def __init__(self, home, version):
         self.version = version
         self.cache = home / "update-cache.json"
-        self.available = ""
+        self.available = None
         self.pending = None
 
     def start(self, manual):
@@ -201,7 +322,8 @@ class Checker:
         else:
             return None
         self.pending = None
-        self.available = result.get("version", "")
+        self.available = (Asset(result["version"], result["size"], result.pop("digest"))
+                          if result["status"] == "available" else None)
         if data is not None:
             try:
                 _save(self.cache, result["checked"], data)
@@ -209,12 +331,8 @@ class Checker:
                 pass  # The current check still succeeded on a read-only data drive.
         return result
 
-    def download(self, version):
-        # A WebView message never gets to supply a URL, executable or command line.
-        if not self.available or version != self.available:
-            return False
-        try:
-            os.startfile(download_url(self.available), "open")
-            return True
-        except OSError:
-            return False
+    def select(self, version):
+        # The WebView can only echo the version of the last offer.
+        if self.pending or not self.available or version != self.available.version:
+            raise UpdateError(CHANGED)
+        return Download(self.available)

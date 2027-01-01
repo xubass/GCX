@@ -321,7 +321,7 @@ function releaseRows(setting){
   const r=s.release;
   const rows=[...updates.controls()];
   if(r.source){
-    rows.push(info(t("Running from source. Downloading an installer does not change this checkout."),"small"));
+    rows.push(info(t("In-app updates are available in the Windows installation. Your source files stay unchanged."),"small"));
     return rows;
   }
   const actions=el("div");

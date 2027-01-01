@@ -78,6 +78,7 @@ for file in ("ui/updates.js", "ui/updates.css", "ui/local-update.js", "ui/local-
 new = sys.argv[2]
 data = dict(draft=False, prerelease=False, tag_name="v"+new,
             assets=[dict(name="GCX-Setup-"+new+".exe", state="uploaded",
+                         size=1024, digest="sha256:"+"a"*64,
                          browser_download_url=updater.download_url(new))])
 assert updater.parse_release(data, installed.version)["status"] == "available"
 """, baseline, upgrade)
@@ -104,6 +105,10 @@ assert "read-only" in cmd and stdin=="text" and not env
     print("PASS clean profile detection and offline GCX adapters in isolated Python", flush=True)
     publish(upgrade, install=False)
     package = test/f"artifacts/GCX-Setup-{upgrade}.exe"
+    for origin, target in [(upgrade+"-"+"c"*16,upgrade+"-"+"b"*16),(first["Current"],baseline+"-"+"d"*16)]:
+        assert "重新检查更新" in run(package, "--quiet", "--update-from", origin, target, success=False)
+        assert active()==first and history()==original
+    print("PASS in-app setup refuses changed installation or mismatched target",flush=True)
     corrupt = test/"damaged.exe"
     payload = bytearray(package.read_bytes())
     index = payload.index(b"PK\x03\x04") + 140

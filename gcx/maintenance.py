@@ -1,4 +1,5 @@
-"""Coordinate local publishing and a cooperative, checkpointed Windows restart."""
+"""Coordinate background updates and a cooperative, checkpointed Windows restart."""
+from concurrent.futures import CancelledError
 from contextlib import closing
 import hashlib
 import json
@@ -8,8 +9,9 @@ import queue
 import secrets
 import subprocess
 
-from . import storage
+from . import storage, updater
 from .adapters import NO_WINDOW
+from .installation import INSTALL_FAILED
 from .state import FINAL, control, queue_ready
 
 
@@ -58,6 +60,7 @@ class Maintenance:
         self.console = console
         self.build = self.restart = self.offer = None
         self.worker = self.backup = None
+        self.transfer = None
         self.progress = queue.SimpleQueue()
         self.restored = None
         self.relaunch = None
@@ -116,17 +119,31 @@ class Maintenance:
         if action == "continueProject":
             self._resume(args)
             return
+        if action == "cancelDownload":
+            if self.transfer and args.get("id") == self.build["id"] and self.transfer.cancel():
+                self.build = dict(self.build, cancelling=True)
+            return
         if self.worker or not c.release.version:
             return
-        if action == "rollback":
+        if action in {"online", "confirmPublish"} and (c.setup.action == "install" or c.storage_change):
+            raise ValueError("Finish the current setup or connection check before restarting.")
+        if action == "online":
+            transfer = c.updates.select(args.get("version"))
+            if c.release.info().get("current") != c.release.version:
+                raise updater.UpdateError(updater.CHANGED)
+            self.offer = None
+            self.worker = c.local_pool.submit(c.release.install_online, transfer, self.progress.put)
+            self.transfer = transfer
+            self.build = dict(stage="download", online=True, id=secrets.token_hex(8),
+                              version=transfer.asset.version, received=0, size=transfer.asset.size)
+            self._notify("started")
+        elif action == "rollback":
             c.release.open("rollback")
         elif action == "publish":
             binding = c.release.binding()
             self._offer("local", binding, source=binding[1])
         elif action == "confirmPublish":
             binding = self._take("local", args)
-            if c.setup.action == "install" or c.storage_change:
-                raise ValueError("Finish the current setup or connection check before restarting.")
             self.worker = c.local_pool.submit(c.release.publish, binding, self.progress.put)
             self.build = dict(stage="pack", version="", id=secrets.token_hex(8))
             self._notify("started")
@@ -156,16 +173,24 @@ class Maintenance:
         prior = self.build
         done = self.worker.done()
         while not self.progress.empty():
-            stage, version = self.progress.get_nowait()
+            stage, version, *received = self.progress.get_nowait()
             self.build = dict(self.build, stage=stage, version=version)
+            if received:
+                self.build["received"] = received[0]
         if done:
             worker, self.worker = self.worker, None
+            transfer, self.transfer = self.transfer, None
             self.console.release.next_read = 0
             try:
+                if self.build.get("cancelling"):
+                    raise CancelledError()
                 version = worker.result()
                 self.build = dict(self.build, stage="ready" if version else "unchanged", version=version)
+            except CancelledError:
+                self.build = dict(self.build, stage="cancelled")
             except Exception as exc:
-                self.build = dict(self.build, stage="failed", message=str(exc))
+                message = str(exc) if not transfer or isinstance(exc, updater.UpdateError) else INSTALL_FAILED
+                self.build = dict(self.build, stage="failed", message=message, recheck=message == updater.CHANGED)
         return prior != self.build
 
     def _pause(self):

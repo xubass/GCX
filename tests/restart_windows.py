@@ -1,7 +1,7 @@
 """Run the real launcher, controller and two WebView2 windows in a TRIAL install.
 
-Inject only an offline click driver into the temporary UI directories. Do not
-touch registered shortcuts, user profiles, Gemini, Codex or a real project.
+With --online, replace GitHub with a second real TRIAL installer served from
+memory. Never touch registered shortcuts, user profiles or a real project.
 """
 from contextlib import closing
 import json
@@ -29,13 +29,13 @@ localStorage.gcxSetupV1="ready";
   setInterval(()=>{
     if(!state)return;
     const screen=document.querySelector("#modal[open] #localUpdate")?.dataset.screen;
-    if(state.release.version==="1.0.34"){
+    if(state.release.version===baseline){
       if(stage===0){
         stage++;
         click("[data-do=settings]");
         click("#settings-tab-updates");
-        click("#installActions button");
-      }else if(stage===1&&screen==="source"){
+        click(online?"#checkUpdate":"#installActions button");
+      }else if(stage===1&&(online?document.querySelector("#modal[open] #updateNotes"):screen==="source")){
         stage++;
         click("#modalFoot .primary");
       }else if(stage===2&&screen==="progress"){
@@ -64,23 +64,41 @@ localStorage.gcxSetupV1="ready";
 """
 
 
-def test_windows(folder):
+def test_windows(folder,online=False):
     home, app = folder/"UserData", folder/"Programs/GCX"
     env = dict(os.environ, GCX_TRIAL=str(folder), GCX_HOME=str(home))
     home.mkdir()
+    baseline=(ROOT/"release/VERSION").read_text("utf-8-sig").strip() if online else "1.0.34"
     subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", ROOT/"release/publish.py",
-                    "--trial", "--install", "--quiet", "--version", "1.0.34"],
+                    "--trial", *([] if online else ["--install"]), "--quiet", "--version", baseline],
                    env=env, cwd=ROOT, timeout=150, check=True)
+    if online:
+        subprocess.run([folder/"artifacts"/f"GCX-Setup-{baseline}.exe","--quiet"],
+                       env=env,cwd=folder,timeout=90,check=True)
+        prefix,patch=baseline.rsplit(".",1)
+        env["GCX_TRIAL_NEXT"]=f"{prefix}.{int(patch)+1}"
+        subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", ROOT/"release/publish.py",
+                        "--trial", "--quiet", "--version",env["GCX_TRIAL_NEXT"]],
+                       env=env, cwd=ROOT, timeout=150, check=True)
 
     def release():
-        name=json.loads((app/"active.json").read_text("utf-8-sig"))["Current"]
+        # Windows can briefly deny a new handle during Setup's File.Replace.
+        for attempt in range(30):
+            try:
+                name=json.loads((app/"active.json").read_bytes())["Current"]
+                break
+            except (PermissionError,FileNotFoundError):
+                if attempt==29:
+                    raise
+                time.sleep(.02)
         path=(app/"versions"/name).resolve(strict=True)
         assert path.parent==app/"versions"
         return path
 
     def driver(version):
         index=version/"ui/index.html"
-        (index.parent/"trial-clicks.js").write_text(DRIVER, "utf-8")
+        config="const baseline="+json.dumps(baseline)+",online="+json.dumps(online)+";\n"
+        (index.parent/"trial-clicks.js").write_text(config+DRIVER, "utf-8")
         index.write_text(index.read_text("utf-8").replace("<title>GCX</title>",
             '<title>GCX</title><script src="trial-clicks.js"></script>'), "utf-8")
 
@@ -92,6 +110,25 @@ import os
 from gcx import gui
 from gcx.state import enqueue,queue_followup
 folder=Path(os.environ["GCX_TRIAL"])
+if version:=os.environ.get("GCX_TRIAL_NEXT"):
+    import io, hashlib, time
+    from gcx import updater
+    setup=folder/"artifacts"/f"GCX-Setup-{version}.exe"
+    payload=setup.read_bytes()
+    asset=dict(name=setup.name,size=len(payload),digest="sha256:"+hashlib.sha256(payload).hexdigest(),
+               state="uploaded",browser_download_url=updater.download_url(version))
+    updater.fetch_release=lambda:dict(tag_name="v"+version,assets=[asset],draft=False,prerelease=False)
+    class Response(io.BytesIO):
+        status=200
+        headers={"Content-Length":str(len(payload))}
+        def read1(self,n):
+            time.sleep(.004)
+            return super().read1(n)
+    class OfflineGitHub:
+        def open(self,request,timeout):
+            assert request.full_url==asset["browser_download_url"]
+            return Response(payload)
+    updater.build_opener=lambda policy:OfflineGitHub()
 work=folder/"商城前端"
 other=folder/"订单服务"
 work.mkdir()
@@ -99,6 +136,8 @@ other.mkdir()
 loop=gui.main_loop
 def prepare(c):
     c.automatic=False
+    if os.environ.get("GCX_TRIAL_NEXT"):
+        assert c.release.trial and not c.release.info()["local"]
     for path in (other,work):
         c.select(path)
         with c.store.update() as s:
@@ -119,7 +158,13 @@ gui.run(work)
             driver(new)
         assert first.wait(timeout=75)==0
         assert new!=old, log.read_text("utf-8")
-    print("PASS real Settings → background publish → ready → confirm two projects → exit",flush=True)
+    if online:
+        assert new.name.startswith(env["GCX_TRIAL_NEXT"]+"-")
+        assert not list(app.glob(".update-*"))
+        assert json.loads((app/"active.json").read_bytes())["Previous"]==old.name
+        print("PASS real Settings → in-app download → verified quiet setup → ready → confirm two projects → exit",flush=True)
+    else:
+        print("PASS real Settings → background publish → ready → confirm two projects → exit",flush=True)
     for _ in range(280):
         text=log.read_text("utf-8")
         if text.count(" exit ")>=2:
@@ -141,7 +186,7 @@ if __name__=="__main__":
     (ROOT/".build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT/".build",prefix="restart-trial-") as temp:
         try:
-            test_windows(Path(temp))
+            test_windows(Path(temp),"--online" in sys.argv)
         finally:
             # WebView2 can hold its profile briefly after the native host closes.
             lock=Path(temp)/"UserData/WebView2/EBWebView/lockfile"

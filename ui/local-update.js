@@ -1,14 +1,20 @@
 "use strict";
-// Local installs and restart decisions belong to the controller. Only echo the
+// Installs and restart decisions belong to the controller. Only echo the
 // short-lived confirmation token and the version that was shown to the user.
 const localUpdate=(()=>{
-  const stages=["pack","verify","install"];
+  const stages=b=>[b?.online?"download":"pack","verify","install"];
+  const stepKey=b=>b.stage+b.version+(b.cancelling?"-cancel":"");
   const send=(action,data={})=>post("maintenance",{action,...data});
-  const building=()=>stages.includes(s?.release?.build?.stage);
+  const building=()=>stages(s?.release?.build).includes(s?.release?.build?.stage);
   const visible=()=>modal.open?$("localUpdate")?.dataset.screen:"";
-  const status=()=>({
-    pack:t("Packaging local update"),verify:t("Verifying local update"),install:t("Backing up and installing")
-  })[s.release.build.stage];
+  const status=()=>{
+    const b=s.release.build;
+    if(b.cancelling)return t("Cancelling download…");
+    return {
+      pack:t("Packaging local update"),download:t("Downloading GCX {version}",b),
+      verify:b.online?t("Verifying the installer"):t("Verifying local update"),install:t("Backing up and installing")
+    }[b.stage];
+  };
   let expanded=false, offered="", opened="", finishShown=false, restoreOpen=false, previousRows=[];
   let lastCurrent="", external="", continuing="";
 
@@ -45,9 +51,14 @@ const localUpdate=(()=>{
   }
   function progress(){
     const build=s.release.build;
-    const current=stages.indexOf(build.stage);
+    const current=stages(build).indexOf(build.stage);
     if(current<0)return;
     opened=build.id;
+    if(build.online)onlineProgress(build,current);
+    else localProgress(build,current);
+    $("localUpdate").dataset.stage=stepKey(build);
+  }
+  function localProgress(build,current){
     const track=el("div","local-stages");
     track.setAttribute("role","status");
     const labels=[
@@ -79,14 +90,63 @@ const localUpdate=(()=>{
     panel("progress",t("Preparing local update"),caption,[
       track,info(hint+" "+t("Keep working. GCX will let you know when the update is ready.")),detail
     ],[toggle,btn(t("Run in background"),"primary",()=>closeModal())]);
-    $("localUpdate").dataset.stage=build.stage+build.version;
+  }
+  function onlineProgress(b,current){
+    const steps=el("div","online-steps");
+    const labels=[t("Download update"),t("Verify installer"),t("Back up and install")];
+    labels.forEach((label,i)=>{
+      const row=el("div","online-step"+(i===current?" current":i<current?" complete":""));
+      if(i<current)row.append(icon("circle-check"));
+      else if(i===current)row.append(icon("loader-circle","spin"));
+      else row.append(el("span","online-pending"));
+      row.append(el("span","",i===current?status():label));
+      if(i===0&&current===0){
+        const amount=el("span","online-amount"),bar=el("progress");
+        amount.id="downloadAmount";
+        bar.id="downloadMeter";
+        bar.setAttribute("aria-label",t("Download progress"));
+        bar.max=b.size;
+        row.append(amount,bar);
+      }
+      steps.append(row);
+    });
+    const actions=[];
+    if(current===0){
+      const cancel=btn(t("Cancel download"),"local-details",()=>{
+        cancel.disabled=true;
+        send("cancelDownload",{id:b.id});
+      });
+      cancel.disabled=!!b.cancelling;
+      actions.push(cancel);
+    }
+    actions.push(btn(t("Run in background"),"primary",()=>closeModal()));
+    panel("progress",t("Updating GCX"),"GCX "+s.release.version+" → "+b.version,[
+      steps,info(t("Keep working. GCX will let you know when the update is ready."),"small")
+    ],actions);
+    meter(b);
+  }
+  function meter(b){
+    const bar=$("downloadMeter");
+    if(!bar||bar.getAttribute("value")===String(b.received))return;
+    bar.value=b.received;
+    const mib=value=>(value/1048576).toFixed(1);
+    $("downloadAmount").textContent=mib(b.received)+" / "+mib(b.size)+" MiB · "+Math.floor(100*b.received/b.size)+"%";
+  }
+  function onlineFailed(b){
+    panel("failed",t("Update unsuccessful"),"GCX "+s.release.version+" → "+b.version,[
+      note(t(b.message),"error"),info(t("Your current window and tasks are still running."),"small")
+    ],[btn(t("Back to work"),"secondary",()=>closeModal()),b.recheck?
+      btn(t("Check for updates"),"primary",updates.recheck):
+      btn(t("Try again"),"primary",()=>updates.install(b.version),"refresh-cw")]);
   }
   function ready(version){
     const n=s.projects.filter(p=>p.restartActive??((p.active&&!p.paused)||p.chatPending)).length;
     const body=[info(t("Restart GCX to use the new version. Choose Restart later to keep working."))];
     if(n)body.push(note(n===1?t("One project is running. GCX will ask again before restarting."):
       t("{n} projects are running. GCX will ask again before restarting.",{n}),"warning"));
-    panel("ready",t("GCX {version} is ready",{version}),t("Local update · Current version {version}",s.release),body,[
+    const online=s.release.build?.online&&s.release.build.version===version;
+    panel("ready",t("GCX {version} is ready",{version}),online?
+      t("Installed · Current version {version}",s.release):t("Local update · Current version {version}",s.release),body,[
       btn(t("Restart later"),"secondary",()=>closeModal()),
       btn(t("Restart and update"),"primary",()=>restart(version),"refresh-cw")
     ]);
@@ -202,14 +262,22 @@ const localUpdate=(()=>{
     const b=r.build;
     if(!b)return;
     if(building()){
-      if(opened!==b.id||(visible()==="progress"&&$("localUpdate").dataset.stage!==b.stage+b.version))progress();
+      const visibleProgress=visible()==="progress";
+      if(opened!==b.id||(visibleProgress&&$("localUpdate").dataset.stage!==stepKey(b)))progress();
+      else if(visibleProgress&&b.stage==="download")meter(b);
       return;
     }
     if(offered===b.id)return;
     if(modal.open&&visible()!=="progress"&&!$("settings-updates")?.matches(":not([hidden])"))return;
     offered=b.id;
-    if(b.stage==="failed")failed(b.message);
-    else if(b.stage==="ready"&&r.current===b.version)ready(b.version);
+    if(b.stage==="cancelled"){
+      if(visible()==="progress")closeModal(false);
+      toast(t("Download cancelled."));
+    }else if(b.stage==="failed"){
+      if(b.online)onlineFailed(b);
+      else failed(b.message);
+    }else if(b.stage==="ready"&&r.current===b.version)ready(b.version);
+    else if(b.online)onlineFailed({...b,recheck:true,message:"The release changed. Check for updates again."});
     else{
       if(visible()==="progress")closeModal(false);
       toast(t("No local changes. GCX is up to date."));

@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from gcx import updater
 from gcx.gui import Console
 from gcx.installation import Release
 from gcx.shell import main_loop
@@ -314,6 +315,37 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(self.m.view()["build"]["stage"],"ready")
         self.assertEqual(self.m.view()["current"],"1.0.35")
         self.assertFalse(self.m.restart)
+
+    def test_online_transfer_only_uses_checked_asset_and_does_not_pause_work(self):
+        self.active(self.first.name)
+        self.app.updates = updater.Checker(self.home,"1.0.34")
+        self.app.updates.available = updater.Asset("1.0.35",1024,"a"*64)
+        project = self.job("queued")
+        pending = Future()
+        with patch.object(self.app.local_pool,"submit",return_value=pending) as submit:
+            self.action("online",url="https://example.org/bad.exe",digest="b"*64,size=25)
+            self.action("online")
+            self.action("publish")
+            submit.assert_called_once()
+            callback,transfer,progress = submit.call_args.args
+            self.assertEqual(callback,self.app.release.install_online)
+            self.assertEqual(transfer.asset,self.app.updates.available)
+            self.assertEqual(self.m.build["stage"],"download")
+            progress(("download","1.0.35",512))
+        with patch.object(self.app.scheduler,"schedule") as schedule:
+            self.app.pulse()
+            schedule.assert_called_once()
+        self.assertFalse(self.app.can_close())
+        self.assertEqual(self.m.view()["build"]["received"],512)
+        self.action("cancelDownload",id="stale")
+        self.assertFalse(self.m.build.get("cancelling"))
+        self.action("cancelDownload",id=self.m.build["id"])
+        self.assertTrue(self.m.build["cancelling"])
+        pending.cancel()
+        self.m.poll_build()
+        self.assertEqual(self.m.build["stage"],"cancelled")
+        self.assertFalse(self.m.restart or self.m.worker or project.store.read()["paused"])
+        self.assertTrue(self.app.updates.select("1.0.35"))
 
     def test_already_paused_steps_remain_paused_and_never_automatically_resume(self):
         p = self.job("run")

@@ -25,8 +25,8 @@ html[lang=en] #updateItems li{grid-template-columns:4.8em minmax(0,1fr)}
 #updateItems .update-new{color:var(--link)}
 #updateItems .update-fixed{color:var(--ok)}
 .update-hint{margin-top:18px;color:var(--sub);font-size:12.5px;align-items:flex-start}
-.update-hint[role=alert]{color:var(--danger)}
-.update-hint svg{width:16px;height:16px;margin-top:2px}
+.update-url{user-select:text;overflow-wrap:anywhere}
+.update-hint svg{width:16px;height:16px;margin-top:2px;flex:none}
 #modal:has(#updateNotes) #modalFoot{padding-top:20px;gap:9px}
 .update-skip{color:var(--sub);padding:7px 9px;margin-left:-8px;margin-right:auto;font-size:13px}
 .update-dot::after{content:"";width:7px;height:7px;border-radius:50%;background:var(--link);margin-left:auto}
@@ -36,6 +36,7 @@ html[lang=en] #updateItems li{grid-template-columns:4.8em minmax(0,1fr)}
 #modalBody #settings-updates .setting-label{min-width:0;flex:1}
 #modalBody #settings-updates .small{margin-top:16px}
 @media(max-width:460px){
+  #modal:has(#updateNotes) .update-size{display:none}
   #modal:has(#updateNotes){padding:16px}
   #modal:has(#updateNotes) .modal-head::before{width:35px;height:35px}
   #modal:has(#updateNotes) #modalTitle{font-size:16px}

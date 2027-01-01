@@ -1866,7 +1866,6 @@ function receive({data}) {
     case "startup":syncStartup(data);break;
     case "updateResult":updates.result(data);break;
     case "maintenance":localUpdate.receive(data);break;
-    case "updateDownload":updates.downloaded(data.opened);break;
     case "storageInfo":showStorage(data);break;
     case "storageConfirm":confirmStorage(data);break;
   }

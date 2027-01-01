@@ -274,6 +274,13 @@ static class Windows
         Directory.CreateDirectory(Versions);
         Plain(Versions);
         State old = File.Exists(Active) ? Read() : null;
+        // Recheck both identities inside the install mutex. A concurrent
+        // rollback or a different installer invalidates the user's selection.
+        int update = Array.IndexOf(args, "--update-from");
+        if (update >= 0 && (!quiet || index >= 0 || old == null || args.Length != update + 3 ||
+            args[update+1] != old.Current || args[update+2] != Package.Id ||
+            new Version(Package.Version) <= new Version(VersionOf(old.Current))))
+            throw new IOException("已安装版本或更新包已改变，请重新检查更新。");
         State state = new State { Current=Package.Id };
         if (old != null)
         {

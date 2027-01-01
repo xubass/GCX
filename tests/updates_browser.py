@@ -6,7 +6,8 @@ from playwright.sync_api import sync_playwright
 from themes_browser import ROOT, STATE
 
 
-RELEASE = dict(version="1.0.34", current="1.0.34", previous="1.0.33", local=False)
+RELEASE = dict(version="1.0.37", current="1.0.37", previous="1.0.36", local=False)
+SIZE=17680384
 CHANGES = [
     dict(kind="fixed", text="从托盘恢复后，补充要求不再重复显示。"),
     dict(kind="new", text="现在可以按关键词搜索历史任务。"),
@@ -44,10 +45,10 @@ def exercise(browser, lang, theme, width, height):
             page.reload()
         state(**extra)
 
-    def result(status="available",version="1.0.35",notes=CHANGES):
+    def result(status="available",version="1.0.38",notes=CHANGES):
         data=dict(type="updateResult",status=status)
         if status=="available":
-            data.update(version=version,notes=notes)
+            data.update(version=version,notes=notes,size=SIZE)
         if status in ("available","current"):
             data["checked"]=page.evaluate("Math.floor(Date.now()/1000)")
         page.evaluate("data=>deliver(data)",data)
@@ -79,9 +80,10 @@ def exercise(browser, lang, theme, width, height):
     assert checks()==[False]
     result()
     assert page.is_visible("#updateNotes")
-    assert "1.0.34" in page.inner_text("#modalTitle") and "1.0.35" in page.inner_text("#modalTitle")
+    assert "1.0.37" in page.inner_text("#modalTitle") and "1.0.38" in page.inner_text("#modalTitle")
     assert page.locator("#updateItems li:visible").count()==3
-    assert not page.evaluate("messages.some(m=>m.cmd==='downloadUpdate')")
+    assert not page.evaluate("messages.some(m=>m.cmd==='maintenance')")
+    assert page.inner_text("#modalFoot .primary")==("立即更新" if lang=="zh-CN" else "Update now")
     fit()
     capture("popup")
     page.click(".update-toggle")
@@ -131,7 +133,7 @@ def exercise(browser, lang, theme, width, height):
     page.click(".update-skip")
     assert page.is_visible("#settings-updates")
     assert not page.locator("[data-do=settings].update-dot").count()
-    assert page.evaluate("localStorage.gcxSkippedUpdate")== "1.0.35"
+    assert page.evaluate("localStorage.gcxSkippedUpdate")== "1.0.38"
     load()
     page.clock.run_for(4500)
     result()
@@ -141,19 +143,67 @@ def exercise(browser, lang, theme, width, height):
     result(notes=[dict(kind="fixed",text="<b>literal</b>")])
     assert page.inner_text("#updateItems span")=="<b>literal</b>" and not page.locator("#updateItems b").count()
     page.click("#modalFoot .primary")
-    assert page.evaluate("messages.at(-1).cmd==='downloadUpdate' && messages.at(-1).version==='1.0.35'")
+    assert page.evaluate("messages.at(-1).action==='online' && messages.at(-1).version==='1.0.38'")
     assert not page.evaluate("'url' in messages.at(-1)")
-    page.evaluate("deliver({type:'updateDownload',opened:false})")
-    assert page.is_visible("#updateNotes [role=alert]") and page.is_enabled("#modalFoot .primary")
+    assert not page.is_visible("#modal")
+
+    def progress(stage,identifier,**extra):
+        build=dict(stage=stage,id=identifier,online=True,version="1.0.38",size=SIZE,received=0)
+        build.update(extra)
+        state(release=dict(RELEASE,build=build,current="1.0.38" if stage=="ready" else RELEASE["version"]))
+        fit()
+
+    progress("download","one")
+    assert page.is_visible("#downloadMeter")
+    page.focus("#modalFoot .primary")
+    progress("download","one",received=SIZE//2)
+    assert "50%" in page.inner_text("#downloadAmount")
+    assert page.evaluate("document.activeElement.matches('#modalFoot .primary')")
+    capture("download")
+    page.click("#modalFoot .local-details")
+    assert page.evaluate("messages.at(-1).action==='cancelDownload' && messages.at(-1).id==='one'")
+    progress("download","one",cancelling=True,received=SIZE//2)
+    assert page.is_disabled("#modalFoot .local-details")
+    progress("cancelled","one")
+    assert not page.is_visible("#modal")
+    page.clock.run_for(3600)
+    settings()
+    page.click("#availableUpdate button")
     page.click("#modalFoot .primary")
-    page.evaluate("deliver({type:'updateDownload',opened:true})")
-    assert "GCX-Setup-1.0.35.exe" in page.inner_text("#modalBody")
+    progress("download","two")
+    progress("failed","two",message="Download failed. Check the network and retry.")
+    assert page.is_visible("#localUpdate[data-screen=failed]")
+    capture("retry")
     page.click("#modalFoot .primary")
+    assert page.evaluate("messages.at(-1).action==='online' && messages.at(-1).version==='1.0.38'")
+    progress("download","three")
+    page.click("#modalFoot .primary")
+    progress("download","three",received=SIZE//2)
+    assert not page.is_visible("#modal")
+    settings()
+    assert page.is_disabled("#checkUpdate")
+    page.click("#installActions button")
+    assert page.is_visible("#downloadMeter") and "50%" in page.inner_text("#downloadAmount")
+    progress("verify","three")
+    assert not page.is_visible("#downloadMeter")
+    progress("install","three")
+    assert not page.is_visible("#modalFoot .local-details")
+    capture("install")
+    page.click("#modalFoot .primary")
+    progress("ready","three")
+    assert page.is_visible("#localUpdate[data-screen=ready]")
+    assert ("安装完成" if lang=="zh-CN" else "Installed") in page.inner_text("#modalTitle")
+    capture("ready")
+    page.click("#modalFoot .secondary")
+    assert not page.evaluate("messages.some(m=>m.action==='restart')")
+    settings()
+    assert page.is_disabled("#checkUpdate") and "1.0.38" in page.inner_text("#installActions")
+    assert not page.evaluate("messages.some(m=>m.cmd==='downloadUpdate')")
 
     # A newer version waits for setup, other projects, the composer and existing dialogs.
     load(setup=dict(phase="checking"))
     page.clock.run_for(4400)
-    result(version="1.0.36")
+    result(version="1.0.39")
     assert not page.is_visible("#modal")
     state(backgroundActive=1)
     page.clock.run_for(3500)
@@ -170,21 +220,21 @@ def exercise(browser, lang, theme, width, height):
     page.clock.run_for(3500)
     assert page.is_visible("#updateNotes")
     page.click("#modalFoot .secondary")
-    assert page.evaluate("localStorage.gcxLaterUpdate")== "1.0.36"
+    assert page.evaluate("localStorage.gcxLaterUpdate")== "1.0.39"
     # A resident process can go a full day without restarting.
     page.clock.fast_forward(12*3600*1000+1000)
     assert checks()==[False,False]
-    result(version="1.0.36")
+    result(version="1.0.39")
     assert not page.is_visible("#modal")
     page.clock.fast_forward(12*3600*1000+1000)
     if len(checks())==3:
-        result(version="1.0.36")
+        result(version="1.0.39")
     assert page.is_visible("#updateNotes")
     page.keyboard.press("Escape")
     assert page.evaluate("Number(localStorage.gcxLaterUntil)<=Date.now()")
     load()
     page.clock.run_for(4500)
-    result(version="1.0.36")
+    result(version="1.0.39")
     assert page.is_visible("#updateNotes")
     page.keyboard.press("Escape")
     settings()
@@ -192,7 +242,7 @@ def exercise(browser, lang, theme, width, height):
     page.keyboard.press("Escape")
     load()
     page.clock.run_for(4500)
-    result(version="1.0.37")
+    result(version="1.0.40")
     assert not page.is_visible("#modal")
     settings()
     page.locator("#setting-hint-autoUpdates").click()
@@ -209,20 +259,20 @@ def exercise(browser, lang, theme, width, height):
         assert "…" not in page.inner_text("#updateStatus")
     page.click("#checkUpdate")
     page.keyboard.press("Escape")
-    result(version="1.0.38")
+    result(version="1.0.41")
     assert not page.is_visible("#modal")
     settings()
     page.click("#availableUpdate button")
     assert page.is_visible("#updateNotes")
-    state(release=dict(RELEASE,current="1.0.38"))
+    state(release=dict(RELEASE,current="1.0.41"))
     assert not page.is_visible("#modal")
     settings()
-    assert page.is_disabled("#checkUpdate") and "1.0.38" in page.inner_text("#installActions")
+    assert page.is_disabled("#checkUpdate") and "1.0.41" in page.inner_text("#installActions")
 
     page.evaluate("localStorage.clear()")
     load()
     page.clock.run_for(4500)
-    page.evaluate("""notes=>deliver({type:'updateResult',status:'available',version:'1.0.35',notes,
+    page.evaluate("""notes=>deliver({type:'updateResult',status:'available',version:'1.0.38',notes,
       cached:true,checked:Math.floor(Date.now()/1000)-120})""",CHANGES)
     assert page.is_visible("#updateNotes")
     page.keyboard.press("Escape")
@@ -231,11 +281,11 @@ def exercise(browser, lang, theme, width, height):
     page.keyboard.press("Escape")
     page.clock.fast_forward(3600*1000+1000)
     assert checks()==[False,False]
-    result(version="1.0.36")
+    result(version="1.0.39")
     assert page.is_visible("#updateNotes")
 
     page.evaluate("localStorage.clear()")
-    load(release=dict(version="1.0.34",source=True))
+    load(release=dict(version="1.0.37",source=True))
     page.clock.run_for(6000)
     assert not checks()
     settings()
@@ -243,6 +293,7 @@ def exercise(browser, lang, theme, width, height):
     page.click("#checkUpdate")
     result()
     assert page.is_visible("#updateNotes")
+    assert page.inner_text("#modalFoot .primary")==("复制下载链接" if lang=="zh-CN" else "Copy download link")
     page.keyboard.press("Escape")
     assert not errors, errors
     page.close()

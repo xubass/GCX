@@ -1129,10 +1129,6 @@ class Console:
             self.storage_command(cmd,args)
         elif cmd=="checkUpdate":
             self.updates.start(manual=args.get("manual") is True)
-        elif cmd=="downloadUpdate":
-            current = self.release.info().get("current") if self.release.version else None
-            ready = current and current != self.release.version
-            self.emit("updateDownload", opened=not ready and self.updates.download(args.get("version")))
         elif cmd=="refreshUsage":
             self.usage.refresh(manual=True)
         elif cmd=="autoUsage":
@@ -1365,6 +1361,8 @@ class Console:
         build_changed = self.maintenance.poll_build()
         update = self.updates.poll()
         if update:
+            if not self.release.version and update.get("version"):
+                update["downloadUrl"] = updater.download_url(update["version"])
             self.emit("updateResult", **update)
         if self.file_request and self.file_request[-1].done():
             project,job,request,future = self.file_request

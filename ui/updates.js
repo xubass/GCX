@@ -3,7 +3,7 @@
 const updates=(()=>{
   const hour=3600000;
   let started=false, checking=false, manualPane=null, latest=null, lastRelease="", dismissed="";
-  let checkTimer, promptTimer, composing=false, downloadButton=null, localBusy=false;
+  let checkTimer, promptTimer, composing=false, localBusy=false;
   const staged=()=>s?.release?.current && s.release.current!==s.release.version;
   const automatic=()=>s?.release && !s.release.source && prefs.autoUpdates && !staged()&&!localUpdate.building();
   const available=()=>!staged() && !localUpdate.building() && latest?.status==="available";
@@ -70,7 +70,8 @@ const updates=(()=>{
       entry.addEventListener("compositionend",()=>composing=false);
       schedule(4000);
     }
-    const key=JSON.stringify(s.release);
+    // Let the progress dialog update its meter in place. Keep Settings focus.
+    const key=JSON.stringify(s.release,(key,value)=>key==="received"?undefined:value);
     if(key===lastRelease)return;
     lastRelease=key;
     if(staged()){
@@ -80,7 +81,7 @@ const updates=(()=>{
         closeModal(false);
         toast(t("Version {version} is ready",{version:s.release.current}));
       }
-    }else if(localBusy&&!localUpdate.building())schedule(4000);
+    }else if(localBusy&&!localUpdate.building())schedule(s.release.build?.online?hour:4000);
     localBusy=localUpdate.building()||!!staged();
     $("installActions")?.replaceChildren(...installationRows());
     refresh();
@@ -117,7 +118,7 @@ const updates=(()=>{
     if(!item.hidden){
       const label=item.querySelector("div");
       label.textContent=t("GCX {version} is available",latest);
-      if(skipped())label.append(el("span","",t("Skipped. You can still download this version.")));
+      if(skipped())label.append(el("span","",t("Skipped. You can still view this update.")));
       else if(delayRemaining()>0){
         const until=new Date(Number(localStorage.getItem("gcxLaterUntil")));
         label.append(el("span","",t("Reminders paused until {time}.",{
@@ -157,7 +158,8 @@ const updates=(()=>{
   }
   function open(fromSettings){
     if(!available())return;
-    const {version,notes}=latest;
+    const {version,notes,size,downloadUrl}=latest;
+    const source=s.release.source;
     clearTimeout(promptTimer);
     const panel=el("section");
     panel.id="updateNotes";
@@ -183,7 +185,9 @@ const updates=(()=>{
     }
     panel.append(head,notes.length?list:info(t("No release notes were provided.")));
     const hint=el("div","update-hint");
-    hint.append(icon("shield-check"),el("span","",t("GCX backs up before installing and keeps your projects, chats and settings.")));
+    hint.append(icon("shield-check"),el("span","",source?
+      t("In-app updates are available in the Windows installation. Your source files stay unchanged."):
+      t("GCX will download, verify and install the update in the background. You choose when to restart.")));
     panel.append(hint);
     function dismiss(skip){
       closeModal(false);
@@ -195,38 +199,39 @@ const updates=(()=>{
         $("checkUpdate").focus();
       }else toast(skip?t("Skipped this version."):t("Reminder postponed for 24 hours."));
     }
-    const download=btn(t("Download update"),"primary",()=>{
-      download.disabled=true;
-      downloadButton={button:download,version};
-      post("downloadUpdate",{version});
+    const primary=source?btn(t("Copy download link"),"primary",async()=>{
+      try{
+        await navigator.clipboard.writeText(downloadUrl);
+        primary.textContent=t("Copied");
+      }catch{
+        hint.textContent=downloadUrl;
+        hint.classList.add("update-url");
+      }
+    },"copy"):btn(t("Update now"),"primary",()=>{
+      primary.disabled=true;
+      install(version);
     },"download");
     show(t("GCX {version} is available",{version}),[panel],[
       btn(t("Skip this version"),"update-skip",()=>dismiss(true)),
-      btn(t("Remind me later"),"secondary",()=>dismiss(false)),download
+      btn(t("Remind me later"),"secondary",()=>dismiss(false)),primary
     ],()=>closeForSession(version));
-    $("modalTitle").append(el("small","",t("Current version {version} · Windows x64",s.release)));
+    const caption=el("small","",t("Current version {version} · Windows x64",s.release));
+    if(size)caption.append(el("span","update-size"," · "+(size/1048576).toFixed(1)+" MiB"));
+    $("modalTitle").append(caption);
     panel.tabIndex=-1;
     panel.focus({preventScroll:true});
   }
-  function downloaded(opened){
-    if(!downloadButton)return;
-    const {button,version}=downloadButton;
-    downloadButton=null;
-    if(!button.isConnected||!modal.open)return;
-    button.disabled=false;
-    if(!opened){
-      const hint=$("updateNotes").querySelector(".update-hint");
-      hint.setAttribute("role","alert");
-      hint.textContent=t("Could not open the download. Check your default browser and check for updates again.");
-      return;
-    }
+  function install(version){
     closeModal(false);
+    if(!available()||latest.version!==version||checking)return recheck();
+    if(skipped())localStorage.removeItem("gcxSkippedUpdate");
     closeForSession(version);
-    show(t("Download opened in your browser"),[
-      info(t("Open GCX-Setup-{version}.exe from your browser’s downloads and confirm installation.",{version})),
-      info(t("After installation, go to Settings → Version & updates to restart GCX.")),
-      info(t("By default, closing the window only hides it in the tray."),"small")
-    ],[btn(t("Got it"),"primary",()=>closeModal())]);
+    post("maintenance",{action:"online",version});
   }
-  return {sync,controls,preference,result,downloaded,refresh};
+  function recheck(){
+    settings();
+    $("settings-tab-updates").click();
+    check(true);
+  }
+  return {sync,controls,preference,result,install,recheck,refresh};
 })();

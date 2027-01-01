@@ -154,7 +154,10 @@ def build_app(directory, version, source_hash, trial):
         dest.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(file, dest)
     shutil.copyfile(HERE / "verify.py", bundle / "verify.py")
-    (bundle / "release.json").write_text(json.dumps(dict(version=version, sourceHash=source_hash, schema=1)), "utf-8")
+    meta = dict(version=version, sourceHash=source_hash, schema=1)
+    if trial:
+        meta["trial"] = True
+    (bundle / "release.json").write_text(json.dumps(meta), "utf-8")
     runtime(bundle / "runtime")
     native = bundle / "native"
     native.mkdir()
