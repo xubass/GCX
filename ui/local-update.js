@@ -125,12 +125,15 @@ const localUpdate=(()=>{
     ],actions);
     meter(b);
   }
+  function downloadAmount(b){
+    const mib=value=>(value/1048576).toFixed(1);
+    return mib(b.received)+" / "+mib(b.size)+" MiB · "+Math.floor(100*b.received/b.size)+"%";
+  }
   function meter(b){
     const bar=$("downloadMeter");
     if(!bar||bar.getAttribute("value")===String(b.received))return;
     bar.value=b.received;
-    const mib=value=>(value/1048576).toFixed(1);
-    $("downloadAmount").textContent=mib(b.received)+" / "+mib(b.size)+" MiB · "+Math.floor(100*b.received/b.size)+"%";
+    $("downloadAmount").textContent=downloadAmount(b);
   }
   function onlineFailed(b){
     panel("failed",t("Update unsuccessful"),"GCX "+s.release.version+" → "+b.version,[
@@ -264,7 +267,11 @@ const localUpdate=(()=>{
     if(building()){
       const visibleProgress=visible()==="progress";
       if(opened!==b.id||(visibleProgress&&$("localUpdate").dataset.stage!==stepKey(b)))progress();
-      else if(visibleProgress&&b.stage==="download")meter(b);
+      else if(b.stage==="download"){
+        if(visibleProgress)meter(b);
+        const amount=$("backgroundDownload");
+        if(amount&&amount.textContent!==downloadAmount(b))amount.textContent=downloadAmount(b);
+      }
       return;
     }
     if(offered===b.id)return;
@@ -288,5 +295,5 @@ const localUpdate=(()=>{
     const r=s?.release;
     if(!modal.open&&r&&!r.restart&&(external||(r.build&&!building()&&offered!==r.build.id)))sync();
   });
-  return {receive,sync,holdOpen,building,progress,status,restart};
+  return {receive,sync,holdOpen,building,progress,status,restart,downloadAmount};
 })();

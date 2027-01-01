@@ -336,16 +336,19 @@ function installationRows(){
   const r=s.release,rows=[];
   const action=(label,name)=>btn(label,"secondary",()=>{closeModal();post("maintenance",{action:name})});
   if(localUpdate.building()){
-    rows.push(pair(localUpdate.status(),t("Running in the background. You can keep working."),"loader-circle",
-      btn(t("View progress"),"secondary",()=>localUpdate.progress())));
+    const downloading=r.build.stage==="download"&&!r.build.cancelling;
+    const subtitle=downloading?localUpdate.downloadAmount(r.build):t("Running in the background. You can keep working.");
+    const row=pair(localUpdate.status(),subtitle,"loader-circle",btn(t("View progress"),"secondary",()=>localUpdate.progress()));
+    if(downloading)row.querySelector("span").id="backgroundDownload";
+    rows.push(row);
     return rows;
   } else if(r.current && r.current!==r.version){
     rows.push(pair(t("Version {version} is ready",{version:r.current}),
       t("Restart when you are ready. No need to install again."),"check",
       btn(t("Restart and update"),"primary",()=>localUpdate.restart(r.current))));
   } else if(r.local){
-    rows.push(pair(t("Local update"),t("Build and verify local changes in the background. Choose when to restart."),
-      null,action(t("Update"),"publish")));
+    rows.push(pair(t("Local source update"),t("Build from the linked development folder. For GitHub releases, use Check for updates above."),
+      null,action(t("Build update"),"publish")));
   }
   if(r.previous)rows.push(pair(t("Previous version {version}",{version:r.previous}),
     t("Switch versions and keep your latest history."),null,action(t("Roll back"),"rollback")));

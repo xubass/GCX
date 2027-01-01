@@ -66,6 +66,8 @@ def exercise(browser, lang, theme, width, height):
     primary = "#modalFoot .primary"
     state()
     settings()
+    assert "GitHub" in page.inner_text("#installActions")
+    assert page.locator("#installActions button").first.inner_text() in ("打包更新","Build update")
     page.locator("#installActions button").first.click()
     action("publish")
     event("local",source="D:/开发目录/<script>bad()</script>",token="local-token")
