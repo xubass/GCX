@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from . import compaction
+from . import compaction, rules
 from .reports import prepare_report
 
 
@@ -13,17 +13,23 @@ LIMIT = 1200
 LAYER_UNITS = 800
 CONTEXT_TARGET = LAYER_UNITS * 2 + compaction.RECALL_UNITS
 CONTEXT_UNITS = 3200
-CONTEXT_VERSION = 3
+CONTEXT_VERSION = 4
 CONFIRM = ("decisions", "preferences")
 MAX_ISSUES = 8
 STATUS_FIELDS = ("project", "progress", "verdict")
 VERDICTS = {"passed":"通过", "failed":"未通过", "partial":"部分通过", "unverified":"未验证"}
 PENDING_REVIEW = re.compile(r"(?:等待|待|尚待)\s*(?:Gemini\s*)?(?:最终)?(?:验收|复核)", re.I)
 ISSUE_ID = re.compile(r"^(I[1-9]\d*)[：:\s]+(.+)$")
+HIGH_VALUE_CHECKPOINT = re.compile(
+    r"(?i)(?:原因|因为|兼容|约束|必须|不能|避免|失败|未通过|阻塞|回退|迁移|事务|并发|权限|安全|"
+    r"依赖|入口|架构|接口|数据库|备份|验收|验证|实测|采用|替换|改用|坑|"
+    r"[/\\]|\.[a-zA-Z0-9]{1,8}\b|"
+    r"reason|compatib|constraint|fallback|migration|transaction|concurr|permission|"
+    r"dependency|entry|architecture|interface|backup|verified|pitfall)")
 FIELDS = {"项目现状":"project", "开发进度":"progress", "未解决问题":"issues", "已解决编号":"resolved"}
 FIELD_LINE = re.compile(r"\s*(?:[-*]\s*)?(项目现状|开发进度|未解决问题|已解决编号)\s*[:：]\s*(.+)")
 ARTIFACT_LINE = re.compile(r"\s*(?:[-*]\s*)?保存路径\s*[:：]\s*([\w./\\ ()-]{1,135}\.[a-zA-Z0-9]{1,10})\s*")
-TASK_CONTEXT = ("memory_context", "auto_context", "history_context", "context_receipt")
+TASK_CONTEXT = ("memory_context", "auto_context", "history_context", "context_receipt", "rule_context")
 WORK_HISTORY = ("recent_work", "checkpoints")
 UNSAFE = re.compile(
     r"(?i)https?://|(?:^|[\s：:])(?:[/~]|\\\\)|(?:^|[\s：:/\\])\.\.[/\\]|(?:\.env|\.ssh|\.codex)\b|"
@@ -47,6 +53,17 @@ def _fact(value, limit=320):
     text = safe_note(value)
     if (not text or len(text)>limit or "\n" in text or UNSAFE.search(text)
             or text.rstrip("。.") in ("无", "无新增", "无变化", "暂无", "未核实", "不变", "未验证", "无未解决问题")):
+        return ""
+    return text
+
+
+def _checkpoint(value, kind):
+    text = _fact(value, 160)
+    if not text:
+        return ""
+    if kind not in ("none", "change", "finding", "project"):
+        return ""
+    if not HIGH_VALUE_CHECKPOINT.search(text):
         return ""
     return text
 
@@ -179,9 +196,17 @@ def _entries(auto):
     return [auto[k] for k in STATUS_FIELDS if k in auto] + auto.get("issues",[])
 
 
-def shared(s):
+def rule_context(s):
+    """Return the frozen AGENTS snapshot for this task, if enabled."""
+    value = s.get("rule_context")
+    return value if isinstance(value, dict) and value.get("text") else None
+
+
+def shared(s, *, include_rules=True):
     """Both model adapters read this exact task snapshot. No running chat history."""
     result = {}
+    if include_rules and (project_rules := rule_context(s)):
+        result["项目规则"] = project_rules
     if s.get("remember") and s.get("use_memory",True):
         if s.get("auto_context"):
             result["自动记录"] = s["auto_context"]
@@ -217,6 +242,13 @@ def release(s):
 
 def prepare(s, goal):
     """Choose once at task start, including when a queued job becomes active."""
+    if s.get("rule_bridge", True):
+        project_rules = rules.snapshot(s.get("_memory_path") or s.get("display_path"))
+        if project_rules and project_rules.get("text"):
+            s["rule_context"] = project_rules
+    if not s.get("remember") or not s.get("use_memory", True):
+        fit(s, CONTEXT_UNITS)
+        return
     if s.get("context_version", 0) < 2:
         # Upgrade the already published progress, not the raw event stream.
         # A verdict from a later job does not qualify that earlier result.
@@ -236,56 +268,83 @@ def prepare(s, goal):
     current.extend(compaction.archival_text(t) for t in tuple(current) if compaction.ISSUE_REFERENCE.search(t))
     current.extend(s["auto_context"].get("issues",{}).values())
     current.extend(line for note in s["memory_context"].values() for line in note.splitlines())
-    history = compaction.recall(s, goal, current)
+    history = compaction.recall(s, goal, current,
+                                connection=s.get("_memory_db"),
+                                workspace=s.get("_memory_workspace"),
+                                workspace_path=s.get("_memory_path") or s.get("display_path"))
     if history:
         s["history_context"] = history
     # Project and recent progress each get 800 units including JSON overhead.
+    # Project rules have their own 800-unit allowance up to CONTEXT_UNITS.
     # Open issues can borrow the reserve. Never let optional history grow it.
-    auto = compaction.size({"自动记录":s["auto_context"]})
-    fit(s,min(CONTEXT_UNITS,max(CONTEXT_TARGET, auto)))
+    rules_size = compaction.size({"项目规则":s["rule_context"]}) if rule_context(s) else 0
+    auto = compaction.size({"自动记录":s["auto_context"]}) + rules_size
+    fit(s,min(CONTEXT_UNITS,max(CONTEXT_TARGET + rules_size, auto)))
 
 
 def fit(s, budget):
-    """Reduce only optional background. Never slice a fact or renumber issues."""
-    if compaction.size(shared(s)) <= budget:
+    """Trim whole context layers until the serialized snapshot fits budget.
+
+    Priority order: current verified facts (auto_context) > project rules
+    (rule_context) > confirmed notes (memory_context) > recalled history
+    (history_context). A fact, issue, or rule line is never sliced into an
+    invalid partial value.
+    """
+    budget = max(0, int(budget))
+
+    def fits():
+        return compaction.size(shared(s)) <= budget
+
+    if fits():
         return
     # Least relevant history goes first. Replace containers, since the caller
     # may be checking a tentative turn with a shallow copy of the state.
     while s.get("history_context"):
         s["history_context"] = s["history_context"][:-1]
-        if compaction.size(shared(s)) <= budget:
+        if not s["history_context"]:
+            s.pop("history_context", None)
+        if fits():
             return
-    notes = s.get("memory_context", {})
-    if notes:
-        s["memory_context"] = {}
-        remaining = budget - compaction.size(shared(s)) - compaction.size({"已确认":{}})
+
+    # A later turn can only reduce the frozen selection, never pull new notes.
+    if notes := s.pop("memory_context", None):
+        remaining = budget - compaction.size({**shared(s), "已确认":{}}) + compaction.size({})
         if remaining > 0:
-            s["memory_context"] = recall(dict(s, notes=notes), s["goal"], remaining)
-        if compaction.size(shared(s)) <= budget:
+            recalled = recall(dict(s, notes=notes), s.get("goal", ""), remaining)
+            if recalled:
+                s["memory_context"] = recalled
+        if fits():
             return
+
+    # Drop optional project rules before discarding current verified facts or
+    # open issue identifiers.
+    if s.pop("rule_context", None) is not None and fits():
+        return
+
     auto = s.get("auto_context", {})
-    selected = {}
+    # Never let a migrated, unverified claim outlive its provenance warning.
+    warning = {"history":auto["history"]} if "history" in auto else {}
+    selected = warning.copy()
     s["auto_context"] = selected
     # Never send an isolated verdict stripped of the progress it qualifies.
     if "progress" in auto:
         selected.update({k:auto[k] for k in ("progress","verdict") if k in auto})
-        if compaction.size(shared(s)) > budget:
-            selected.clear()
+        if not fits():
+            selected.pop("progress")
+            selected.pop("verdict", None)
     if "project" in auto:
         selected["project"] = auto["project"]
-        if compaction.size(shared(s)) > budget:
+        if not fits():
             selected.pop("project")
     for number, text in auto.get("issues", {}).items():
         issues = selected.setdefault("issues", {})
         issues[number] = text
-        if compaction.size(shared(s)) > budget:
+        if not fits():
             issues.pop(number)
             if not issues:
                 selected.pop("issues")
-    if selected and "history" in auto:
-        selected["history"] = auto["history"]
-        if compaction.size(shared(s)) > budget:
-            selected.clear()
+    if selected == warning:
+        s["auto_context"] = {}
 
 
 def public_report(report):
@@ -427,12 +486,36 @@ def _merge(s, report, facts, at, *, inspection=False):
     return progress, verdict
 
 
+def _recalled_checkpoint_ids(s):
+    return {
+        row["id"] for row in s.get("history_context", ())
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+        and compaction.CHECKPOINT_ID.fullmatch(row["id"])
+    }
+
+
+def _supersede_recalled(s, facts, recalled_ids, verdict, has_evidence):
+    """Only a passed review with verified new evidence may retire recalled IDs."""
+    if verdict != "通过" or not has_evidence or not recalled_ids:
+        return
+    raw = facts.get("supersedes")
+    if not isinstance(raw, list):
+        return
+    targets = [
+        item.strip() for item in raw[:compaction.RECALL_LIMIT * 2]
+        if isinstance(item, str) and item.strip() in recalled_ids
+    ]
+    if targets:
+        compaction.supersede(s, targets, s["job"])
+
+
 def complete(s, facts):
     """Only a verified done turn can publish the staged evidence to future work."""
     report = s.pop("context_receipt",None)
     if not s.get("remember") or not s.get("use_memory",True) or report is None or not s.get("step"):
         return
     facts = facts if isinstance(facts,dict) else {}
+    recalled_ids = _recalled_checkpoint_ids(s)
     at = datetime.now().astimezone().isoformat(timespec="seconds")
     modern = s.get("context_version",0)>=3
     inspection = modern and (s.get("permission")=="read" or
@@ -440,10 +523,12 @@ def complete(s, facts):
     prior = s.get("auto_notes",{})
     established = any(k in prior for k in ("project","progress"))
     progress, verdict = _merge(s, report, facts, at, inspection=inspection)
-    checkpoint = _fact(facts.get("checkpoint"), 160)
+    kind = facts.get("kind")
+    legacy_kind = not modern or kind is None
+    checkpoint = _checkpoint(facts.get("checkpoint"), kind) if not legacy_kind else _fact(facts.get("checkpoint"),160)
     if PENDING_REVIEW.search(checkpoint):
         checkpoint = ""
-    if modern and facts.get("kind")=="none":
+    if modern and kind=="none":
         return
     if inspection and established:
         # A repeated audit may change real issues. It must not create a new
@@ -452,6 +537,7 @@ def complete(s, facts):
             return
         known = [i["text"] for i in _entries(s.get("auto_notes",{}))]
         known.extend(row[field] for group in WORK_HISTORY for row in s.get(group,[])
+                     if not row.get("superseded_by")
                      for field in ("progress","checkpoint") if field in row)
         if any(compaction.equivalent(checkpoint,text) for text in known):
             return
@@ -459,12 +545,26 @@ def complete(s, facts):
     # active snapshot. Give it one bounded, attributable slot on replacement.
     old = prior.get("progress",{})
     passed = prior.get("verdict",{})
+    workspace = s.get("_memory_path") or s.get("display_path")
     if (modern and progress and old.get("job") and old["job"]!=s["job"] and old.get("source") in ("review","report")
             and passed.get("job")==old["job"] and passed.get("text")=="通过"
             and not any(r["job"]==old["job"] for field in WORK_HISTORY for r in s.get(field,[]))):
-        compaction.record(s,_fact(old["text"]),"","通过",job=old["job"],milestone=True)
-    compaction.record(s, progress, checkpoint or report.get("artifact",""), verdict,
-                      milestone=bool(report.get("write_step") and progress and verdict=="通过"))
+        compaction.record(s,_fact(old["text"]),"","通过",job=old["job"],milestone=True,workspace=workspace)
+    if legacy_kind:
+        checkpoint = checkpoint or report.get("artifact","")
+    # A project-level result can carry a durable entry or architecture fact in
+    # its progress field. Keep that compatibility path while ordinary changes
+    # without an explicit high-value checkpoint remain recent-only.
+    checkpointable = bool(checkpoint) or legacy_kind or kind=="project"
+    compaction.record(s, progress, checkpoint, verdict,
+                      milestone=bool(report.get("write_step") and progress and verdict=="通过" and checkpointable),
+                      checkpointable=checkpointable, workspace=workspace)
+    if (modern and kind in ("change", "project", "finding")
+            and facts.get("verdict") in ("passed", "通过")):
+        # A transient progress update or an invalid/filtered checkpoint cannot
+        # retire a durable fact. Require a replacement that actually survived.
+        replacement = compaction.archival_text(checkpoint or (progress if kind=="project" else ""))
+        _supersede_recalled(s, facts, recalled_ids, verdict, bool(replacement))
 
 
 def pending_review_note(s):
@@ -541,19 +641,28 @@ def configure(s, action):
 
 
 def recall(s, goal, budget=1600):
-    """Rank complete lines by the current task, then keep a small baseline of project facts."""
+    """Rank confirmed notes by task terms and keep a small project baseline."""
     if not s.get("use_memory", True):
         return {}
-    query = compaction.terms(goal)
+    query = compaction.terms(goal) - compaction.STOPWORDS
     lines = []
+    seen = []
     for topic in TOPICS:
         note = safe_note(s.get("notes", {}).get(topic, ""))
         for line in note.splitlines():
-            if line.strip():
-                score = len(query & compaction.terms(line)) * 10 + (topic in ("project", "preferences"))
-                lines.append((score, topic, line.strip()))
+            line = line.strip()
+            if not line or any(compaction.equivalent(line, value) for value in seen):
+                continue
+            overlap = len(query & compaction.terms(line))
+            # Exact file/code identifiers are stronger than a generic CJK
+            # overlap. The topic bonus keeps a small project baseline when a
+            # new goal has no matching confirmed note.
+            identifiers = query & set(re.findall(r"[a-z0-9_]{2,}", line.casefold()))
+            score = overlap * 10 + min(3, len(identifiers)) * 2 + int(topic in ("project", "preferences"))
+            lines.append((score, TOPICS.index(topic), topic, line))
+            seen.append(line)
     selected = {}
-    for _, topic, line in sorted(lines, key=lambda item: -item[0]):
+    for _, _, topic, line in sorted(lines, key=lambda item: (-item[0], item[1])):
         candidate = {**selected, topic: "\n".join(filter(None, [selected.get(topic), line]))}
         if compaction.size(candidate) <= budget:
             selected = candidate

@@ -1453,6 +1453,55 @@ class LoopTests(unittest.TestCase):
         self.start()
         self.assertIn('"剩余次数":'+str(MAX_STEPS),self.screen.messages[-1])
 
+    def test_full_step_budget_survives_restarts_without_replaying_or_refreshing_memory(self):
+        def restart():
+            saved = self.store.read()
+            self.store = Store(self.work, self.d/"db")
+            self.bot = Router(self.store, self.screen, self.codex)
+            self.bot.recover()
+            self.assertEqual(self.store.read(), saved)
+
+        with self.store.update() as s:
+            s["notes"] = {"project": "结算使用 ledger_v1.py"}
+            enqueue(s, "逐个核对结算入口", "console", access="read")
+            queue_followup(s, "单独核对下一批", access="read")
+            job = s["job"]
+        self.bot.tick()
+        with self.store.update() as s:
+            s["notes"] = {"project": "结算使用 ledger_v2.py"}
+        for step in range(1, MAX_STEPS+1):
+            restart()  # Already sent to Gemini. Only observe this turn.
+            self.assertIn("ledger_v1.py", self.screen.messages[-1])
+            self.assertNotIn("ledger_v2.py", self.screen.messages[-1])
+            self.response("read", f"核对分支 {step}")
+            receipt = f"分支 {step} 已核实"
+            self.codex.dispatch.return_value = dict(codex_session_id="cx1", codex_response=receipt)
+            self.bot.tick()
+            self.check("report")
+            call = self.codex.dispatch.call_args
+            self.assertEqual(call.args[2], f"GCX-{job}-{step}")
+            self.assertEqual(call.kwargs["session"], "" if step == 1 else "cx1")
+            self.assertIn("ledger_v1.py", call.args[1])
+            self.assertNotIn("ledger_v2.py", call.args[1])
+            self.act("pause")
+            restart()  # The receipt is already durable. Do not run Codex again.
+            self.bot.tick()
+            self.assertEqual(len(self.screen.messages), step)
+            self.act("resume")
+            self.bot.tick()
+            self.assertEqual(self.codex.dispatch.call_count, step)
+            self.assertEqual(len(self.screen.messages), step+1)
+            self.assertIn(receipt, self.screen.messages[-1])
+        self.response("done", "已核实所有分支")
+        self.check("done")
+        self.bot.tick()
+        next_job = self.store.read()
+        self.assertEqual((next_job["goal"], next_job["step"], next_job["session"]), ("单独核对下一批", 0, ""))
+        self.assertNotEqual(next_job["job"], job)
+        self.bot.tick()
+        self.assertIn("ledger_v2.py", self.screen.messages[-1])
+        self.assertNotIn("ledger_v1.py", self.screen.messages[-1])
+
     def test_max_steps_and_timeout(self):
         self.start()
         with self.store.update() as s:

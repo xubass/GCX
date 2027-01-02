@@ -67,7 +67,9 @@ def upgrade(store, db, state):
     """One-shot, within the same transaction as the first subsequent project update."""
     if state.get("context_version")!=2 or state.get("phase")!="done" or not state.get("use_memory",True):
         return
-    state["context_version"] = knowledge.CONTEXT_VERSION
+    # This one-shot repair produces the v3 baseline. The next enqueue chooses
+    # the current prompt format and freezes its memory separately.
+    state["context_version"] = 3
     if (state.get("permission")!="read" or state.get("mode")!="read" or not state.get("chat")
             or not state.get("remember") or not state.get("notebook_version")):
         return

@@ -2,9 +2,11 @@
 
 **把一句需求变成能在本地项目里验证的改动。** GCX 是一款 Windows 桌面编程助手。你选好项目、说出目标，Gemini 拆解步骤和验收条件，Codex 在你授权的范围内读代码、改文件、跑测试。GCX 把执行报告带回给 Gemini 核对，省去在聊天窗口和终端之间来回复制的工夫。
 
-**[⬇ 下载 GCX 1.0.39 · Windows x64](https://github.com/xubass/GCX/releases/download/v1.0.39/GCX-Setup-1.0.39.exe)**　16.9 MiB　·　[更新内容](https://github.com/xubass/GCX/releases/tag/v1.0.39)　·　[安装图解](docs/getting-started.md)　·　[只读试用](#试一次只读检查)
+**[⬇ 下载 GCX 1.0.40 · Windows x64](https://github.com/xubass/GCX/releases/download/v1.0.40/GCX-Setup-1.0.40.exe)**　16.9 MiB　·　[更新内容](https://github.com/xubass/GCX/releases/tag/v1.0.40)　·　[安装图解](docs/getting-started.md)　·　[只读试用](#试一次只读检查)
 
-已安装 **1.0.37 或 1.0.38** 的用户可以在新版本提醒中点 **立即更新**。也可以打开 **设置 → 版本与更新 → 检查更新**，全程在 GCX 内完成。
+已安装 **1.0.37 至 1.0.39** 的用户可以在新版本提醒中点 **立即更新**。也可以打开 **设置 → 版本与更新 → 检查更新**，全程在 GCX 内完成。
+
+**1.0.40 新增**　工作任务可以召回相关的历史结论，关联文件变化时会提示复核。GCX 默认将适用的 `AGENTS.md` 项目规则提供给 Gemini，可在 **设置 → 任务** 关闭。[了解项目记忆和规则](docs/data.md#项目记忆)
 
 ![GCX 工作界面。Gemini 列出书架搜索的实现步骤和验收条件，Codex 正在执行，用户补充了 Esc 清空的要求。](docs/images/work.png)
 
@@ -42,7 +44,7 @@ GCX 适合自己维护项目、常在 Gemini 和 Codex 之间切换的开发者�
 
 ## 第一次使用
 
-1. 运行 `GCX-Setup-1.0.39.exe`，从桌面或开始菜单打开 GCX。安装版内置 Python。首次启动会检查环境，按提示安装缺少的组件。
+1. 运行 `GCX-Setup-1.0.40.exe`，从桌面或开始菜单打开 GCX。安装版内置 Python。首次启动会检查环境，按提示安装缺少的组件。
 2. **只想讨论方案** 时，登录 Gemini 桌面端，选择 **仅使用对话**。可以先不配置 Codex。
 3. **要处理本地项目** 时，确认 Gemini 账号可用任务模式，登录 Codex CLI，按引导安装两个任务桥接脚本。点击左侧 **项目 → ＋**，选择项目根目录，切到 **工作**。
 
@@ -76,33 +78,33 @@ GCX 适合自己维护项目、常在 Gemini 和 Codex 之间切换的开发者�
 <details>
 <summary>版本说明、源码与开发指南</summary>
 
-[查看 1.0.39 发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.39) · [下载对应源码（ZIP）](https://github.com/xubass/GCX/archive/refs/tags/v1.0.39.zip) · [开发与命令行](docs/development.md)
+[查看 1.0.40 发布说明](https://github.com/xubass/GCX/releases/tag/v1.0.40) · [下载对应源码（ZIP）](https://github.com/xubass/GCX/archive/refs/tags/v1.0.40.zip) · [开发与命令行](docs/development.md)
 
-安装版对应 [`v1.0.39` 标签](https://github.com/xubass/GCX/tree/v1.0.39)。仓库根目录的 `GCX.exe` 是开发版启动器，运行前请按[开发指南](docs/development.md#从源码启动)配置环境。
+安装版对应 [`v1.0.40` 标签](https://github.com/xubass/GCX/tree/v1.0.40)。仓库根目录的 `GCX.exe` 是开发版启动器，运行前请按[开发指南](docs/development.md#从源码启动)配置环境。
 
 </details>
 
 <details>
 <summary>文件校验与构建指纹（可选）</summary>
 
-**安装包 SHA-256** · [下载校验文件](https://github.com/xubass/GCX/releases/download/v1.0.39/GCX-Setup-1.0.39.exe.sha256)
+**安装包 SHA-256** · [下载校验文件](https://github.com/xubass/GCX/releases/download/v1.0.40/GCX-Setup-1.0.40.exe.sha256)
 
 在安装包所在目录打开 PowerShell，运行以下命令，将输出与下方校验值比较，忽略字母大小写。若不一致，请勿运行该文件。
 
 ```powershell
-(Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.39.exe").Hash
+(Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.40.exe").Hash
 ```
 
 ```text
-72e4b19b340b1f58391afab83bbd1464dd5500b2a9b32cb433f34964e5efe1ca
+4d51cf60b3fd69a912fde84a2386df8a17a141b674d84c92a6e9fa418ad9371e
 ```
 
-**源码构建指纹** · [核对 1.0.39 构建指纹](https://github.com/xubass/GCX/blob/v1.0.39/docs/development.md#核对-1039-构建指纹)
+**源码构建指纹** · [核对 1.0.40 构建指纹](https://github.com/xubass/GCX/blob/v1.0.40/docs/development.md#核对-1040-构建指纹)
 
 此值对应安装包内 `release.json` 的 `sourceHash`，用于核对构建所用的源码。
 
 ```text
-c59a5fe4c83b471bd81f77f75cd0417fd8eab88d5aa28e963d16082300fb6dac
+2f77af510524af027873eda786b4766a80c634d569b327dbfdd41b1a2358241c
 ```
 
 </details>

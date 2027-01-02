@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from .adapters import DATA, DEFAULT_MODEL, FirstTurn, check_model
 from .execution import options
-from . import knowledge, memory_upgrade, progress
+from . import compaction, knowledge, memory_upgrade, progress
 from .reports import STATUS, is_progress, prepare_report
 
 LABELS = {
@@ -73,7 +73,8 @@ def _idle_project(s):
     for field in ("chat","last","title","link","task_mode","display_path","opened_at",
                   "preferred_model","preferred_execution","gemini_model","queue","preferred_mode","chat_model",
                   "autoplan","use_memory","sync_progress","notes","suggestions","notebook_version",
-                  "auto_notes","context_version","issue_counter","progress_used","progress_lines","progress_dismissed",*knowledge.WORK_HISTORY):
+                  "rule_bridge",
+                  "auto_notes","context_version","issue_counter","checkpoint_counter","progress_used","progress_lines","progress_dismissed",*knowledge.WORK_HISTORY):
         if field in s:
             idle[field] = s[field]
     return idle
@@ -121,7 +122,13 @@ def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=Non
         s["discussion"] = {"stage":"open"}
     # The project owns this policy. Honor a previously queued explicit opt-out.
     s["remember"] = s.get("use_memory", True) and workflow.get("memory", True)
-    if s["remember"]:
+    # Older clients can edit the JSON without refreshing the derived index.
+    # Check it only when a task actually needs history, never on idle polls.
+    if (s["remember"] and s.get("_memory_db") is not None
+            and any(s.get(field) for field in knowledge.WORK_HISTORY)):
+        if not Store._sync_memory_fts(s["_memory_db"], s, s["_memory_workspace"], check=True):
+            s["_memory_db"] = None
+    if s["remember"] or s.get("rule_bridge", True):
         knowledge.prepare(s, text)
     if source=="console" and workflow.get("external_progress"):
         progress.attach(s, workflow["external_progress"])
@@ -381,6 +388,32 @@ class Store:
                 position INTEGER NOT NULL, kind TEXT NOT NULL, content BLOB NOT NULL,
                 PRIMARY KEY(event_id,position));
             """)
+            self._memory_fts = False
+            try:
+                existing_fts = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE name='memory_fts' COLLATE NOCASE"
+                ).fetchone()
+                schema = """CREATE VIRTUAL TABLE memory_fts USING fts5(
+                    workspace UNINDEXED, row_key UNINDEXED, job UNINDEXED,
+                    progress, checkpoint, verdict UNINDEXED,
+                    milestone UNINDEXED, checkpointable UNINDEXED)"""
+                expected = "".join(schema.lower().split())
+                found = "".join((existing_fts[0] or "").lower().split()) if existing_fts else ""
+                legacy = expected[:-1] + ",tokenize='trigram')"
+                if not existing_fts or found == legacy:
+                    # Only replace the known disposable projection, atomically.
+                    db.execute("BEGIN IMMEDIATE")
+                    if existing_fts:
+                        db.execute("DROP TABLE memory_fts")
+                    db.execute(schema.replace("TABLE memory_fts", "TABLE IF NOT EXISTS memory_fts"))
+                    db.commit()
+                    self._memory_fts = True
+                else:
+                    self._memory_fts = found == expected
+            except sqlite3.OperationalError:
+                # Some bundled SQLite builds omit FTS5. The JSON state remains
+                # fully functional and compaction.py has a lexical fallback.
+                db.rollback()
 
     def connect(self):
         db = sqlite3.connect(self.db, timeout=8, isolation_level=None)
@@ -391,6 +424,45 @@ class Store:
         row = db.execute("SELECT data FROM projects WHERE workspace=?", (self.key,)).fetchone()
         return json.loads(row[0]) if row else empty()
 
+    @staticmethod
+    def _memory_rows(s, workspace):
+        rows = []
+        for source, values in (("checkpoint", s.get("checkpoints", [])),
+                               ("recent", s.get("recent_work", []))):
+            for index, row in enumerate(values):
+                if not isinstance(row, dict) or row.get("superseded_by"):
+                    continue
+                rows.append((workspace, compaction.row_key(source, index, row),
+                             str(row.get("job", "")),
+                             compaction.fts_text(str(row.get("progress", ""))),
+                             compaction.fts_text(str(row.get("checkpoint", ""))),
+                             str(row.get("verdict", "")),
+                             "1" if row.get("milestone") else "0",
+                             "0" if row.get("checkpointable") is False else "1"))
+        return rows
+
+    @staticmethod
+    def _sync_memory_fts(db, s, key, *, check=False):
+        rows = Store._memory_rows(s, key)
+        db.execute("SAVEPOINT memory_index")
+        try:
+            if check and rows == db.execute(
+                    "SELECT * FROM memory_fts WHERE workspace=? ORDER BY rowid", (key,)).fetchall():
+                return True
+            db.execute("DELETE FROM memory_fts WHERE workspace=?", (key,))
+            if rows:
+                db.executemany("""INSERT INTO memory_fts(
+                    workspace,row_key,job,progress,checkpoint,verdict,milestone,checkpointable)
+                    VALUES(?,?,?,?,?,?,?,?)""", rows)
+            return True
+        except sqlite3.Error:
+            # Never commit a partially rebuilt index, or continue after a
+            # disk error has rolled back the surrounding project transaction.
+            db.execute("ROLLBACK TO memory_index")
+            return False
+        finally:
+            db.execute("RELEASE memory_index")
+
     @contextmanager
     def update(self, *, connection=None):
         """Use a caller-owned transaction when pausing several projects together."""
@@ -400,7 +472,18 @@ class Store:
             s = self.load(db)
             original = s.copy()
             memory_upgrade.upgrade(self,db,s)
-            yield s
+            # This connection is transient and removed before persistence. It
+            # lets knowledge.prepare use the same SQLite transaction without
+            # changing any public enqueue() signatures or saved JSON fields.
+            s["_memory_db"] = db if self._memory_fts else None
+            s["_memory_workspace"] = self.key
+            s["_memory_path"] = self.path
+            try:
+                yield s
+            finally:
+                s.pop("_memory_db", None)
+                s.pop("_memory_workspace", None)
+                s.pop("_memory_path", None)
             events = s.pop("_events", [])
             outputs = s.pop("_outputs", [])
             batch = s.pop("_batch", None)
@@ -434,6 +517,8 @@ class Store:
                     if outputs:
                         db.execute("INSERT INTO execution_outputs VALUES(?,?)",
                                    (row.lastrowid,json.dumps(outputs,ensure_ascii=False)))
+                if self._memory_fts and any(s.get(k) != original.get(k) for k in knowledge.WORK_HISTORY):
+                    self._sync_memory_fts(db, s, self.key)
             if connection is None:
                 db.commit()
 
@@ -641,16 +726,21 @@ class Store:
                 raise ValueError("Finish or stop this task before deleting the conversation.")
             s = json.loads(row[0])
             knowledge.migrate(s)
-            if knowledge.remove_job(s,job):
+            changed_memory = knowledge.remove_job(s,job)
+            if changed_memory:
                 db.execute("UPDATE projects SET data=? WHERE workspace=?", (json.dumps(s,ensure_ascii=False),key))
+            target_state = s
             if s["job"]==job:
                 if s["phase"] not in FINAL or queue_ready(s):
                     raise ValueError("Finish or stop this task before deleting the conversation.")
                 idle = _idle_project(s)
+                target_state = idle
                 db.execute("UPDATE projects SET data=? WHERE workspace=?",
                            (json.dumps(idle,ensure_ascii=False),key))
                 for token in self._batches(s) - self._batches(idle):
                     db.execute("DELETE FROM visual_batches WHERE workspace=? AND batch=?", (key,token))
+            if self._memory_fts and changed_memory:
+                self._sync_memory_fts(db, target_state, key)
             # Foreign keys also remove the corresponding model and output metadata.
             db.execute("DELETE FROM events WHERE workspace=? AND job=?", (key,job))
             db.execute("DELETE FROM chats WHERE workspace=? AND job=?", (key,job))
@@ -679,8 +769,9 @@ class Store:
                     db.execute("SELECT 1 FROM chats WHERE workspace=? AND pending=1", (key,)).fetchone()):
                 raise ValueError("Finish or stop active chats and tasks and empty the queue before clearing history.")
             # No per-job memory removal here. Shared summaries outlive the transcript.
+            idle = _idle_project(s)
             db.execute("UPDATE projects SET data=? WHERE workspace=?",
-                       (json.dumps(_idle_project(s),ensure_ascii=False),key))
+                       (json.dumps(idle,ensure_ascii=False),key))
             db.execute("DELETE FROM visual_batches WHERE workspace=?", (key,))
             db.execute("DELETE FROM events WHERE workspace=? AND job!=''", (key,))
             db.execute("DELETE FROM chats WHERE workspace=?", (key,))

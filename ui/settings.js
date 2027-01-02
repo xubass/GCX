@@ -285,6 +285,27 @@ function settingsView() {
     toggle.onchange=()=>post("setProgressSync",{path,enabled:toggle.checked});
     return row;
   }
+  function projectRules() {
+    const files=Array.isArray(s.ruleFiles)?s.ruleFiles:[];
+    const available=files.length>0;
+    const row=el("label","row setting-toggle"), label=el("span","setting-label");
+    const title=t("Use project rules");
+    const description=el("small","",available
+      ? t("For new Work tasks, share AGENTS.md rules with Gemini. Codex reads them from the project folder.")
+      : t("No AGENTS.md was found in this project."));
+    label.append(document.createTextNode(title),description);
+    const toggle=el("input");
+    toggle.type="checkbox";
+    toggle.checked=available && s.ruleBridge!==false;
+    toggle.disabled=!available;
+    toggle.setAttribute("aria-label",title);
+    toggle.setAttribute("aria-describedby","projectRulesHint");
+    description.id="projectRulesHint";
+    row.title=available?t("Project rules file detected: {files}",{files:files.join(", ")}):"";
+    toggle.onchange=()=>post("setRuleBridge",{path:s.path,enabled:toggle.checked});
+    row.append(label,toggle);
+    return row;
+  }
   const connection=btn("","row",services);
   connection.id="settingsConnection";
   const caption=el("div","",t("Gemini connection"));
@@ -294,7 +315,7 @@ function settingsView() {
   const preferences=[
     ["appearance",t("Appearance"),"monitor",[themePicker(),languagePicker()]],
     ["tasks",t("Tasks"),"list-checks",[
-      outputPicker(),limitPicker(),projectSync(),
+      outputPicker(),limitPicker(),projectSync(),projectRules(),
       setting(t("Show starter prompts"),t("Display task ideas under the new task composer."),"prompts","showPrompts")
     ]],
     ["shortcuts",t("Shortcuts"),"keyboard",[
@@ -381,7 +402,11 @@ function storageSize(bytes){
 }
 function showStorage(data){
   const panel=$("storageControls");
-  if(!panel||!modal.open)return;
+  const result=data.freed==null?"":t("Database compacted. Freed {size}.",{size:storageSize(data.freed)});
+  if(!panel||!modal.open){
+    if(result)toast(result);
+    return;
+  }
   const actions=el("div","storage-actions");
   const open=smallIcon("folder-open",t("Open data folder"),()=>post("storageOpen"));
   const move=btn(t("Move data"),"secondary",()=>post("browseStorage",{language}));
@@ -392,9 +417,11 @@ function showStorage(data){
   const usage=el("div","storage-usage");
   const bar=el("div","storage-bar"),legend=el("div","storage-legend");
   bar.setAttribute("aria-hidden","true");
+  const free=data.reclaimable??0, images=Math.min(data.images,data.database-free);
   const groups=[
-    [t("Chats & memory"),Math.max(0,data.database-data.images),"var(--link)"],
-    [t("Chat images"),data.images,"var(--ok)"],
+    [t("Chats & project data"),data.database-free-images,"var(--link)"],
+    [t("Chat images"),images,"var(--ok)"],
+    [t("Reclaimable space"),free,"var(--offline)"],
     [t("Backups"),data.backups,"var(--warn)"],
     [t("App data & drafts"),data.profile+data.drafts,"var(--sub)"]
   ];
@@ -429,11 +456,21 @@ function showStorage(data){
   amount.oninput();
   controls.append(amount,save);
   const backup=btn(t("Back up now"),"secondary",()=>{backup.disabled=true;post("storageBackup")});
+  const compact=btn(t("Compact database"),"secondary",()=>{
+    for(const control of panel.querySelectorAll("button,input"))control.disabled=true;
+    compact.textContent=t("Compacting…");
+    post("storageCompact");
+  });
+  compact.id="compactDatabase";
+  compact.disabled=!free;
+  const hint=result||(free?t("Reclaim about {size} when tasks and chats are idle. Chats, images and project memory are kept.",
+    {size:storageSize(free)}):t("No unused database pages to reclaim."));
   const clear=btn(t("Clear cache"),"secondary",()=>post("storageCache"));
   clear.disabled=!data.cache;
   panel.replaceChildren(folder,usage,
     pair(t("Backups to keep"),t("Keep the latest 1–100 automatic backups. The default is 5."),null,controls),
     pair(t("Local backups"),t("{n} saved. GCX backs up before updates and moves.",{n:data.count}),null,backup),
+    pair(t("Database space"),hint,null,compact),
     pair(t("Browser cache"),t("{size} can be cleared without changing chats or preferences.",{size:storageSize(data.cache)}),null,clear));
   if(data.custom)panel.append(pair(t("Default folder"),data.default,null,
     btn(t("Move back"),"secondary",()=>post("storageDefault"))));

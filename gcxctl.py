@@ -71,6 +71,7 @@ def main():
     change.add_argument("--restore-default", action="store_true",help="迁回默认目录")
     change.add_argument("--keep",type=int,help="自动备份保留数量，1 至 100")
     change.add_argument("--backup",action="store_true",help="立即创建并校验本地快照")
+    change.add_argument("--analyze",action="store_true",help="只读分析图片重复量、消息大小和标准备份占用")
     memory = ops.add_parser("memory", help="管理当前工作区的后台项目记忆，不启动模型")
     memory.add_argument("action", choices=("status","on","off","clear"), nargs="?", default="status",
                         help="查看是否启用、开启、关闭或清空本项目记忆（含旧版笔记）")
@@ -100,6 +101,8 @@ def main():
 
 def execute(args):
     if args.op=="storage":
+        if args.analyze:
+            return storage.analyze(DATA)
         if args.keep is not None:
             storage.set_limit(DATA,args.keep)
         if args.backup:

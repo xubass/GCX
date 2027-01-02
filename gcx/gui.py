@@ -18,7 +18,7 @@ from .codex_model import cli_default, session_model
 from .execution import model_catalog
 from .instance import ProjectLock
 from .maintenance import Maintenance
-from . import installation, knowledge, onboarding, progress, storage, updater, vision, viewports
+from . import installation, knowledge, onboarding, progress, rules, storage, updater, vision, viewports
 from .outputs import MAX_FILES, open_output, original_prompt, public_result, task_files
 from .presentation import as_events, english
 from .previews import task_images
@@ -361,6 +361,7 @@ class Project:
                     requestedCodex=s.get("requested_codex"),
                     importing=self.importing, error=self.error,
                     syncProgress=s.get("sync_progress",False), memoryEnabled=s.get("use_memory",True),
+                    ruleBridge=s.get("rule_bridge",True), ruleFiles=rules.files(self.store.path),
                     progressHint=self.progress_hint if not self.chat_mode and s["phase"] in FINAL else None,
                     previewAvailable=bool(self.router.local_preview(s)),
                     maxSteps=step_limit(s) if s["phase"] not in FINAL else MAX_STEPS,
@@ -413,6 +414,12 @@ class Project:
                 if not args["enabled"]:
                     knowledge.revoke_auto_progress(s)
             self.progress_hint = None
+            return
+        if cmd=="setRuleBridge":
+            with self.store.update() as s:
+                if type(args.get("enabled")) is not bool:
+                    raise ValueError("Choose whether to bridge project rules.")
+                s["rule_bridge"] = args["enabled"]
             return
         if cmd=="confirmVisual":
             # The previous UI promised to keep even the receipt local until
@@ -1123,6 +1130,24 @@ class Console:
             storage.set_limit(home,args.get("limit"))
         if cmd=="storageBackup":
             storage.snapshot(home)
+        if cmd=="storageCompact":
+            if (self.maintenance.worker or self.maintenance.backup or self.setup.action or self.storage_change or
+                    any(p.chat_turn or p.pending or p.importing or p.candidate for p in self.projects.values())):
+                raise ValueError(storage.COMPACT_BUSY)
+            # Serialize with new work on the controller, as for a manual backup.
+            # The native window runs separately and keeps processing UI events.
+            try:
+                freed = storage.compact(home)
+            except Exception:
+                # The settings page disables its controls while compacting.
+                # Refresh it before the normal error notification so a busy
+                # or low-space result does not leave the page stuck disabled.
+                try:
+                    self.emit("storageInfo",**storage.info(home),saved=False)
+                finally:
+                    raise
+            self.emit("storageInfo",**storage.info(home),freed=freed)
+            return
         self.emit("storageInfo",**storage.info(home),saved=cmd!="storageInfo")
 
     def handle(self, args):
@@ -1144,7 +1169,7 @@ class Console:
             else:
                 self.setup.request(self, args.get("action"), args.get("component", ""))
         elif cmd in ("storageInfo","storageOpen","storagePicked","storageDefault","storageCache",
-                   "storageLimit","storageBackup","storageCommit"):
+                   "storageLimit","storageBackup","storageCompact","storageCommit"):
             self.storage_command(cmd,args)
         elif cmd=="checkUpdate":
             self.updates.start(manual=args.get("manual") is True)

@@ -1,4 +1,5 @@
 """Offline settings and real controller, with disposable data and a simulated native folder choice."""
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -34,6 +35,10 @@ def exercise(browser,locale,width,height,base):
         assert not errors,errors
         return commands
     try:
+        with closing(app.store.connect()) as db:
+            db.execute("CREATE TABLE scratch(payload BLOB)")
+            db.execute("INSERT INTO scratch VALUES(zeroblob(1048576))")
+            db.execute("DROP TABLE scratch")
         page.goto((ROOT/"ui/index.html").as_uri())
         app.emit("state",**app.snapshot())
         page.click("[data-do=settings]")
@@ -41,6 +46,22 @@ def exercise(browser,locale,width,height,base):
         assert sync()[-1]["cmd"]=="storageInfo"
         assert str(home) in page.inner_text("#settings-storage")
         assert page.input_value("#backupLimit")=="5"
+        zh=locale=="zh-CN"
+        assert ("可回收空间" if zh else "Reclaimable space") in page.inner_text(".storage-legend")
+        before=storage.info(home)
+        assert before["reclaimable"]>=1048576
+        assert page.locator(".storage-legend>div").count()==5
+        assert page.evaluate("""n=>document.querySelector('.storage-usage strong').textContent.includes(storageSize(n))""",
+                             sum(before[k] for k in ("database","profile","drafts","backups")))
+        assert page.evaluate("""n=>document.querySelector('.storage-size').textContent===storageSize(n)""",
+                             before["databaseUsed"]-before["images"])
+        page.click("#compactDatabase")
+        assert page.is_disabled("#compactDatabase")
+        assert sync()[-1]["cmd"]=="storageCompact"
+        assert ("已释放" if zh else "Freed") in page.inner_text("#storageControls")
+        assert page.is_disabled("#compactDatabase")
+        assert storage.info(home)["database"]<before["database"]
+        assert page.evaluate("document.querySelector('#settings-storage').scrollWidth<=document.querySelector('#settings-storage').clientWidth")
         for _ in range(3):
             page.click("#storageControls .row:nth-child(4) button")
             sync()

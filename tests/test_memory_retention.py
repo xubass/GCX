@@ -31,6 +31,31 @@ def saved(state):
 
 
 class RetentionTests(unittest.TestCase):
+    def test_low_value_change_stays_recent_and_high_value_checkpoint_is_admitted(self):
+        s = empty()
+        for i in range(6):
+            enqueue(s, "调整按钮", "console")
+            finish(s, "开发进度：按钮颜色已调整", kind="change",
+                   checkpoint="按钮颜色改成蓝色", verdict="passed", mode="workspace-write")
+        self.assertNotIn("按钮颜色改成蓝色", str(s.get("checkpoints", [])))
+        self.assertTrue(any(row.get("checkpointable") is False for row in s.get("recent_work", [])))
+
+        s = empty()
+        for i in range(6):
+            enqueue(s, "维护备份", "console")
+            finish(s, "开发进度：已完成备份保护", kind="change",
+                   checkpoint="备份必须在完整性校验通过后才能轮换旧快照",
+                   verdict="passed", mode="workspace-write")
+        self.assertIn("完整性校验", str(s.get("checkpoints", [])))
+
+    def test_none_kind_does_not_create_a_checkpoint(self):
+        s = build()
+        enqueue(s, "重复检查", "console")
+        finish(s, "重复检查", kind="none",
+               checkpoint="备份必须在完整性校验通过后才能轮换旧快照", verdict="passed")
+        self.assertNotIn("完整性校验", str(s.get("recent_work", [])))
+        self.assertNotIn("完整性校验", str(s.get("checkpoints", [])))
+
     def test_no_growth_after_reworded_audits_and_false_scope_claims(self):
         s = build()
         original = saved(s)

@@ -4,10 +4,10 @@
 
 ## 从源码启动
 
-要使用与 Windows 安装版 1.0.39 对应的源码，请[下载源码 ZIP](https://github.com/xubass/GCX/archive/refs/tags/v1.0.39.zip) 并解压，或在 PowerShell 中检出发布标签。
+要使用与 Windows 安装版 1.0.40 对应的源码，请[下载源码 ZIP](https://github.com/xubass/GCX/archive/refs/tags/v1.0.40.zip) 并解压，或在 PowerShell 中检出发布标签。
 
 ```powershell
-git clone --branch v1.0.39 --single-branch https://github.com/xubass/GCX.git
+git clone --branch v1.0.40 --single-branch https://github.com/xubass/GCX.git
 Set-Location GCX
 ```
 
@@ -125,15 +125,15 @@ python.exe -B -X utf8 tests\release_windows.py
 
 ### 发布可被客户端发现的更新
 
-1. 确定一个高于已发布版本的三段数字版本号。同步修改 [release/VERSION](../release/VERSION)，从待发布的源码构建，公开发布时显式传入版本号，例如 `python.exe -I -B -X utf8 release\publish.py --version 1.0.39`，避免本机已安装版本影响编号。
-2. 在 GitHub 为同一份源码创建 Release 草稿，标签使用 `v1.0.39` 这样的格式。将 [更新日志示例](../release/notes/1.0.39.md) 的内容放入发布正文。客户端识别「本次更新」下的 Markdown 列表，以及下一级的「新增功能」「体验优化」「问题修复」标题。每条写一行，安装说明放在下一个同级标题下。
-3. 上传 `GCX-Setup-1.0.39.exe` 和对应的 `.sha256` 文件，确认版本和文件名一致，测试通过后再发布为最新正式版。Git 提交、单独推送标签、草稿和预发布均不会触发正式版提醒。
+1. 确定一个高于已发布版本的三段数字版本号。同步修改 [release/VERSION](../release/VERSION)，从待发布的源码构建，公开发布时显式传入版本号，例如 `python.exe -I -B -X utf8 release\publish.py --version 1.0.40`，避免本机已安装版本影响编号。
+2. 在 GitHub 为同一份源码创建 Release 草稿，标签使用 `v1.0.40` 这样的格式。将 [更新日志示例](../release/notes/1.0.40.md) 的内容放入发布正文。客户端识别「本次更新」下的 Markdown 列表，以及下一级的「新增功能」「体验优化」「问题修复」标题。每条写一行，安装说明放在下一个同级标题下。
+3. 上传 `GCX-Setup-1.0.40.exe` 和对应的 `.sha256` 文件，确认版本和文件名一致，测试通过后再发布为最新正式版。Git 提交、单独推送标签、草稿和预发布均不会触发正式版提醒。
 
 1.0.34 起，安装版通过 [GitHub 最新正式版接口](https://api.github.com/repos/xubass/GCX/releases/latest) 检查更新。手动检查会跳过缓存。从 1.0.37 起，安装版可在应用内完成后续更新。源码启动时可以手动检查并复制安装包链接。绑定开发目录的本地打包流程保持独立。
 
 发布前请核对 GitHub 返回的[发行附件元数据](https://docs.github.com/en/rest/releases/assets)。安装包状态必须是 `uploaded`，大小须在 128 MiB 以内，`digest` 须为与本地文件匹配的 `sha256:…`。应用内更新在用户点击后重新读取最新正式版，核对版本、固定下载地址、大小及摘要。下载后检查安装包的 SHA-256 和内置 `release.json`，再调用安装程序的 `--quiet --update-from` 模式。安装程序在同一个安装锁内核对原版本和目标版本。单独上传的 `.sha256` 供手工核对使用。
 
-### 核对 1.0.39 构建指纹
+### 核对 1.0.40 构建指纹
 
 发布时使用 Windows x64 官方 Python 3.12.5 和 Pillow 12.2.0。以下命令读取构建所用的源码和依赖文件，计算安装包内 `release.json` 记录的 `sourceHash`。
 
@@ -141,7 +141,7 @@ python.exe -B -X utf8 tests\release_windows.py
 python.exe -I -B -X utf8 -c "import sys; sys.path.insert(0, 'release'); import publish; print(publish.fingerprint())"
 ```
 
-预期值为 `c59a5fe4c83b471bd81f77f75cd0417fd8eab88d5aa28e963d16082300fb6dac`。指纹包含 Python 的完整版本信息、Pillow 版本、构建文件路径和原始字节，换行符变化也会影响结果。核对下载的安装包本身请使用[安装包 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.39/GCX-Setup-1.0.39.exe.sha256)。
+预期值为 `2f77af510524af027873eda786b4766a80c634d569b327dbfdd41b1a2358241c`。指纹包含 Python 的完整版本信息、Pillow 版本、构建文件路径和原始字节，换行符变化也会影响结果。核对下载的安装包本身请使用[安装包 SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.40/GCX-Setup-1.0.40.exe.sha256)。
 
 ## 测试
 

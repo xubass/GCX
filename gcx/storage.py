@@ -21,6 +21,8 @@ CONFIG = "storage.json"
 DEFAULT_LIMIT = 5
 BACKUP = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 BUSY = "Close other GCX windows and finish pending tasks and chats before moving data."
+COMPACT_BUSY = "Finish pending tasks, chats and backups before compacting the database."
+NO_SPACE = "There is not enough free disk space to compact the database."
 CHANGED = "The storage location changed. Restart GCX before continuing."
 INVALID = "Choose an empty local folder outside the current GCX data folder."
 CACHES = ("Cache", "Code Cache", "GPUCache")
@@ -147,10 +149,14 @@ def _snapshots(home):
     return sorted(result,key=lambda p:(p.name[:15],p.stat().st_mtime_ns,p.name),reverse=True)
 
 
+def _verify(db):
+    if db.execute("PRAGMA integrity_check").fetchall()!=[("ok",)]:
+        raise ValueError("Database integrity check failed. The original data was kept.")
+
+
 def _check_db(path):
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
-        if db.execute("PRAGMA integrity_check").fetchall()!=[("ok",)]:
-            raise ValueError("Database integrity check failed. The original data was kept.")
+        _verify(db)
 
 
 def _prune(home, count, newest=None):
@@ -181,8 +187,58 @@ def set_limit(home, number):
         return _prune(home,number)
 
 
+def _pages(db):
+    size = db.execute("PRAGMA page_size").fetchone()[0]
+    pages = db.execute("PRAGMA page_count").fetchone()[0]
+    free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    return pages*size, free*size
+
+
+def _compact_copy(source, target, deadline):
+    # Keep partial output (including any journal) separate from the backup API.
+    if sqlite3.sqlite_version_info < (3,27,0):
+        return False
+    total, free = _pages(source)
+    if free<=4*1024**2 or free*5<=total:
+        return False
+    if shutil.disk_usage(target.parent).free < 2*(total-free):
+        return False
+    with tempfile.TemporaryDirectory(dir=target.parent) as stage:
+        output = Path(stage)/DB
+        source.set_progress_handler(lambda: time.monotonic()>=deadline, 10000)
+        try:
+            source.execute("VACUUM main INTO ?", (str(output),))
+        except sqlite3.OperationalError as exc:
+            # Only retry transient contention, interrupted work or omitted VACUUM
+            # support. Do not mask disk, permission or database corruption errors.
+            code = getattr(exc, "sqlite_errorcode", 0) & 255
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT) or (
+                    code==sqlite3.SQLITE_ERROR and "syntax error" in str(exc)):
+                return False
+            raise
+        finally:
+            source.set_progress_handler(None, 0)
+        output.rename(target)
+        return True
+
+
+def _backup_db(path, target):
+    deadline = time.monotonic()+60
+    def guard(*_):
+        if time.monotonic()>=deadline:
+            raise TimeoutError(BUSY)
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as source:
+        # Reserve half the existing copy budget for the ordinary online backup.
+        if not _compact_copy(source, target, deadline-30):
+            guard()
+            with closing(sqlite3.connect(target)) as dest:
+                source.backup(dest,pages=256,progress=guard)
+        guard()
+    _check_db(target)
+
+
 def snapshot(home):
-    """Use SQLite's online backup API. Rotate only after verification and publication."""
+    """Rotate only after verification and publication, regardless of copy method."""
     if not (home/DB).is_file():
         return None
     with _lease(home/".backup.lock",True):
@@ -196,14 +252,7 @@ def snapshot(home):
         pending.mkdir()
         final = folder/suffix
         try:
-            deadline = time.monotonic()+60
-            def guard(*_):
-                if time.monotonic()>deadline:
-                    raise TimeoutError(BUSY)
-            with closing(sqlite3.connect((home/DB).as_uri()+"?mode=ro",uri=True)) as source, \
-                    closing(sqlite3.connect(pending/DB)) as target:
-                source.backup(target,pages=256,progress=guard)
-            _check_db(pending/DB)
+            _backup_db(home/DB,pending/DB)
             recent = home/"recent.txt"
             if recent.is_file() and not _link(recent):
                 shutil.copyfile(recent,pending/recent.name)
@@ -231,25 +280,143 @@ def _cache_dirs(home):
 
 def info(home, root=None):
     root = root or root_path()
-    pictures = 0
+    pictures = database = reclaimable = 0
     if (home/DB).is_file():
         with closing(sqlite3.connect((home/DB).as_uri()+"?mode=ro",uri=True)) as db:
+            db.execute("BEGIN")
+            _, free = _pages(db)
+            database = _size(home/DB)
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='chat_images'").fetchone():
                 pictures = db.execute("SELECT coalesce(sum(length(content)),0) FROM chat_images").fetchone()[0]
+            reclaimable = min(free, max(0,database-pictures))
     return dict(location=str(home),default=str(root),custom=home!=root,
-                limit=limit(home),count=len(_snapshots(home)),database=_size(home/DB),images=pictures,
+                limit=limit(home),count=len(_snapshots(home)),database=database,images=pictures,
+                reclaimable=reclaimable,databaseUsed=database-reclaimable,
                 backups=_size(home/"backups")+_size(home/"legacy-backups"),profile=_size(home/"WebView2"),
                 cache=sum(_size(p) for p in _cache_dirs(home)),drafts=_size(home/"drafts"))
 
 
+def _duplicate_images(db):
+    """Compare only same-length candidates. Never return or persist fingerprints."""
+    count = total = 0
+    seen = set()
+    rows = db.execute("""
+        SELECT rowid,length(content) FROM chat_images
+        WHERE length(content) IN (
+            SELECT length(content) FROM chat_images GROUP BY length(content) HAVING count(*) > 1)
+        ORDER BY length(content)""")
+    previous = None
+    for rowid, length in rows:
+        if length != previous:
+            seen.clear()
+            previous = length
+        digest = hashlib.sha256()
+        with db.blobopen("chat_images", "content", rowid, readonly=True) as image:
+            while chunk := image.read(256 * 1024):
+                digest.update(chunk)
+        fingerprint = digest.digest()
+        if fingerprint in seen:
+            count += 1
+            total += length
+        else:
+            seen.add(fingerprint)
+    return count, total
+
+
+def _analyze_db(path, *, live):
+    if _link(path):
+        raise ValueError("GCX cannot analyze a linked database.")
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        total, free = _pages(db)
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        images = size = largest = 0
+        if "chat_images" in tables:
+            images, size, largest = db.execute("""
+                SELECT count(*),coalesce(sum(length(content)),0),coalesce(max(length(content)),0)
+                FROM chat_images""").fetchone()
+        result = dict(databaseBytes=total, freePageBytes=free, imageCount=images, imageBytes=size)
+        if live:
+            duplicates, saved = _duplicate_images(db) if images > 1 else (0, 0)
+            events = messages = 0
+            if "events" in tables:
+                events, messages = db.execute("""
+                    SELECT count(*),coalesce(sum(length(CAST(message AS BLOB))),0) FROM events
+                """).fetchone()
+            result.update(largestImageBytes=largest, duplicateImageCount=duplicates,
+                          duplicateImageBytes=saved, eventCount=events, messageBytes=messages)
+        return result
+
+
+def analyze(home):
+    """Opt-in aggregate diagnostics. Keep BLOB reads out of startup and settings."""
+    live = _analyze_db(home/DB, live=True) if (home/DB).is_file() else None
+    backups = dict(databaseBytes=0, freePageBytes=0, imageCount=0, imageBytes=0)
+    read = skipped = 0
+    for folder in _snapshots(home):
+        try:
+            values = _analyze_db(folder/DB, live=False)
+        except (sqlite3.Error, OSError, ValueError):
+            # A locked or unreadable old snapshot is not a zero-byte snapshot.
+            skipped += 1
+            continue
+        read += 1
+        for key in backups:
+            backups[key] += values[key]
+    return dict(live=live, backups=dict(backups, analyzed=read, skipped=skipped))
+
+
+def _check_idle(db, reason):
+    for (raw,) in db.execute("SELECT data FROM projects"):
+        s = json.loads(raw)
+        if s.get("phase") not in {"done","cancelled","idle","error"} or s.get("queue"):
+            raise ValueError(reason)
+    if db.execute("SELECT 1 FROM chats WHERE pending=1").fetchone():
+        raise ValueError(reason)
+
+
 def check_idle(home):
     with closing(sqlite3.connect((home/DB).as_uri()+"?mode=ro",uri=True)) as db:
-        for (raw,) in db.execute("SELECT data FROM projects"):
-            s = json.loads(raw)
-            if s.get("phase") not in {"done","cancelled","idle","error"} or s.get("queue"):
-                raise ValueError(BUSY)
-        if db.execute("SELECT 1 FROM chats WHERE pending=1").fetchone():
-            raise ValueError(BUSY)
+        _check_idle(db,BUSY)
+
+
+def compact(home):
+    """Reclaim free pages on explicit request, without replacing the live file."""
+    path = home/DB
+    if _link(path):
+        raise ValueError("GCX cannot copy or remove linked files in its data folder.")
+    if not path.is_file():
+        return 0
+    try:
+        with _lease(home/".backup.lock",True), closing(sqlite3.connect(
+                path.as_uri()+"?mode=rw", uri=True, isolation_level=None, timeout=0.5)) as db:
+            # An open window already holds the directory's shared lease. Retain
+            # SQLite's lock across the idle check and VACUUM (outside a transaction).
+            db.execute("PRAGMA locking_mode=EXCLUSIVE")
+            db.execute("BEGIN EXCLUSIVE")
+            _check_idle(db,COMPACT_BUSY)
+            total, free = _pages(db)
+            if not free:
+                return 0
+            if shutil.disk_usage(home).free < 2*total:
+                raise ValueError(NO_SPACE)
+            _verify(db)
+            before = path.stat().st_size
+            db.execute("COMMIT")
+            db.execute("VACUUM")
+            return max(0,before-path.stat().st_size)
+    except ValueError as exc:
+        if str(exc)==BUSY:
+            raise ValueError(COMPACT_BUSY) from None
+        raise
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc,"sqlite_errorcode",0) & 255
+        if code in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+            raise ValueError(COMPACT_BUSY) from None
+        if code==sqlite3.SQLITE_FULL:
+            raise ValueError(NO_SPACE) from None
+        raise
 
 
 def _offline(home):

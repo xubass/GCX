@@ -16,6 +16,9 @@ STALE = "The external progress changed. Remove it or review it again."
 FIELDS = (("goal", "外部目标"), ("commander_note", "项目批注"), ("latest_summary", "开发进度"))
 SOURCES = {"codex":"Codex", "antigravity":"Antigravity"}
 MARKER = re.compile(r"^dispatch\([^,]+,GCX-[^)]+\)$", re.I)
+WRITE = re.compile(r"dispatch\(workspace-write(?:,[^)]*)?\)")
+TRUNCATED_TAIL = re.compile(r"\.\.\.\((?:内容较长|已截断)")
+HISTORY_SUMMARY_CAP = 400
 
 # A project can opt in to sharing short observations, never a goal or a note.
 # Ambiguous, compound or imperative lines stay available for manual review.
@@ -46,7 +49,8 @@ def _known(state):
               *auto.get("issues", {}).values(), *state.get("notes", {}).values()]
     for group in knowledge.WORK_HISTORY:
         for row in state.get(group, []):
-            values.extend((row.get("progress", ""), row.get("checkpoint", "")))
+            if not row.get("superseded_by"):
+                values.extend((row.get("progress", ""), row.get("checkpoint", "")))
     if state.get("payload_source") in ("codex", "manual"):
         values.append(state.get("payload", ""))
     return [_fact(line) for value in values for line in _lines(value)]
@@ -100,7 +104,7 @@ def describe(fields):
 
 def automatic(item):
     """Select facts from an already scoped, attributed and deduplicated preview."""
-    if not item["suggest"]:
+    if not item["suggest"] or item.get("manual_only"):
         return None
     lines = []
     for line in item["fields"].get("开发进度", "").splitlines():
@@ -121,9 +125,64 @@ def _date(value):
         return None
 
 
+def _clean_history_entry(raw):
+    """Strip mid-line 400-char slices and truncation markers from recent_history."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if len(raw) >= HISTORY_SUMMARY_CAP and not raw.endswith(("。", ".", "！", "!", "\n")):
+        raw = raw.rsplit("\n", 1)[0].strip() if "\n" in raw else ""
+    lines = [line for line in raw.splitlines()
+             if line.strip() and not TRUNCATED_TAIL.search(line)]
+    cleaned = "\n".join(lines).strip()
+    if not cleaned:
+        return ""
+    if not knowledge.safe_note(cleaned):
+        raise ValueError(UNSAFE)
+    return cleaned
+
+
+def _history_increments(history, latest_summary, prior, excluded):
+    """Collect unconsumed external execution summaries after the last GCX turn."""
+    if len(history) < 2:
+        return []
+    start = 0
+    for index, row in enumerate(history):
+        if isinstance(row, dict) and MARKER.fullmatch(str(row.get("action", ""))):
+            start = index + 1
+    increments = []
+    for row in history[start:-1]:
+        if not isinstance(row, dict):
+            continue
+        sender = row.get("sender")
+        action = str(row.get("action", ""))
+        if sender not in SOURCES or MARKER.fullmatch(action):
+            continue
+        if action != "push" and not WRITE.fullmatch(action):
+            continue
+        entry_at = _date(row.get("time"))
+        if prior and (not entry_at or entry_at <= prior):
+            continue
+        raw = row.get("summary")
+        # A /cx push with no summary can store its goal as the history text.
+        if not isinstance(raw, str) or not raw.strip() or raw.strip() in excluded:
+            continue
+        if raw.strip() == latest_summary or raw == latest_summary[:HISTORY_SUMMARY_CAP]:
+            continue
+        cleaned = _clean_history_entry(raw)
+        if cleaned:
+            increments.append(cleaned)
+    return increments
+
+
 def preview(data, state):
     """Only an attributable external update may generate a proactive suggestion."""
     history = data.get("recent_history") or []
+    if not isinstance(history, list) or any(not isinstance(row, dict)
+            or not isinstance(row.get("action", ""), str)
+            or not isinstance(row.get("sender", ""), str)
+            or not isinstance(row.get("summary") or "", str) for row in history):
+        raise ValueError(UNSAFE)
     last = history[-1] if history else {}
     action = last.get("action", "")
     summary = (data.get("latest_summary") or "").strip()
@@ -141,15 +200,31 @@ def preview(data, state):
     updated = _date(data.get("updated_at"))
     prior = _date(state.get("auto_notes", {}).get("progress", {}).get("at"))
     fresh = updated and (not prior or updated>prior)
+    excluded = {(data.get(k) or "").strip()[:HISTORY_SUMMARY_CAP] for k in ("goal","commander_note")}
+    earlier = [] if (state.get("session") and data.get("codex_session_id")==state["session"]
+                     and action!="push") else _history_increments(history, summary, prior, excluded)
 
     fields = []
     for key,label in FIELDS:
         value = (data.get(key) or "").strip()
+        if key == "latest_summary":
+            current = "" if own else value
+            if current and (not knowledge.safe_note(current) or data.get("detail_path")):
+                raise ValueError(UNSAFE)
+            # Retain the full latest update even if an older batch would
+            # otherwise exceed the preview limit. Never split a summary.
+            parts = [current] if current else []
+            for entry in reversed(earlier):
+                if compaction.size(describe(dict([*fields, (label, "\n".join([entry, *parts]))]))) > 1800:
+                    break
+                parts.insert(0, entry)
+            if not parts:
+                continue
+            fields.append((label, "\n".join(parts)))
+            continue
         if not value:
             continue
-        if key=="latest_summary" and own:
-            continue
-        if not knowledge.safe_note(value) or (key=="latest_summary" and data.get("detail_path")):
+        if not knowledge.safe_note(value):
             raise ValueError(UNSAFE)
         fields.append((label, value))
     used = state.get("progress_used", [])
@@ -161,8 +236,13 @@ def preview(data, state):
         raise ValueError(KNOWN if fields or summary else EMPTY)
     if compaction.size(describe(novel))>1800:
         raise ValueError(UNSAFE)
-    return dict(id=token,source=source,at=updated.isoformat(timespec="seconds") if updated else "",fields=novel,
-                suggest=bool(fresh and attributed and token!=state.get("progress_dismissed")))
+    result = dict(id=token,source=source,at=updated.isoformat(timespec="seconds") if updated else "",fields=novel,
+                  suggest=bool(fresh and attributed and token!=state.get("progress_dismissed")))
+    # A plan can advance updated_at while retaining an old latest_summary.
+    # Keep ambiguous sources available for manual review only.
+    if action != "push" and not WRITE.fullmatch(action):
+        result["manual_only"] = True
+    return result
 
 
 def attach(state, item):
