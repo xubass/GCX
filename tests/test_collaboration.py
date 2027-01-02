@@ -13,7 +13,8 @@ from PIL import Image
 
 from gcx import adapters, knowledge, vision
 from gcx.gui import Console
-from gcx.router import interpret, request, task_prompt
+from gcx.router import (can_submit_report, interpret, pending_report_draft, request,
+                        submit_report, task_prompt)
 from gcx.state import Store
 
 
@@ -54,6 +55,353 @@ class Collaboration(unittest.TestCase):
         self.router.tick()
         self.router.tick()
         return self.store.read()
+
+    def test_standard_recommends_and_revises_without_forcing_a_design_round(self):
+        self.action("submit",text="做一个任务面板",collaborate=True)
+        self.router.tick()
+        first=self.store.read()["asked"]
+        self.assertIn("标准协作",first)
+        self.assertIn("推荐做法",first)
+        self.assertNotIn("仅当关键决策",first)
+        self.response("ask","推荐 A 全部项目，也可 B 当前项目。",proposal=True)
+        self.assertTrue(self.app.snapshot()["proposal"])
+        self.action("reply",text="B 有什么好处？不要新窗口")
+        self.router.tick()
+        discussed=self.store.read()["asked"]
+        self.assertIn("尚未定案",discussed)
+        self.assertIn("不要新窗口",discussed)
+        self.assertIn("A 全部项目",discussed)
+        self.response("ask","B 的干扰少，建议显示当前项目，可选平铺。",proposal=True)
+        self.action("reply",text="按 B 做，保留搜索框",confirmPlan=True)
+        self.router.tick()
+        self.assertIn("用户已定案",self.store.read()["asked"])
+        s=self.response("edit","改面板",plan=["当前项目内保留搜索框"],checks=["不新增窗口"])
+        self.assertEqual((s["phase"],s["step"]),("approve",0))
+        prompt=task_prompt(s)
+        for expected in ("不要新窗口","按 B 做，保留搜索框","当前项目内保留搜索框","不新增窗口"):
+            self.assertIn(expected,prompt)
+        self.assertNotIn("A 全部项目",prompt)
+        self.action("cancel")
+        self.action("submit",text="按钮改成下载",collaborate=True)
+        self.router.tick()
+        self.assertNotIn("保留搜索框",self.store.read()["asked"])
+        self.assertEqual(self.response("edit","改按钮",plan=["改文字"],checks=["显示下载"])["phase"],"approve")
+
+    def written(self, report="已实现，浏览器交互未验证"):
+        self.action("submit", text="创建静态页面", execution={"strategy":"standard"}, permission="task")
+        self.router.tick()
+        self.response("edit","创建首页", plan=["仅改首页"],checks=["首页可打开"])
+        self.router.codex.dispatch.return_value=dict(codex_response=report, codex_session_id="same")
+        self.router.tick()
+        self.router.tick()
+        return self.store.read()
+
+    def malformed(self, action="edit", tag=None, end="}"):
+        s=self.store.read()
+        # The real maintenance-page regression lost JSON escapes in the
+        # accessibility tree. GCX must never infer an executable instruction.
+        reply='{"gcx":"%s","action":"%s","text":"使用<meta charset="UTF-8">"%s' % (
+            tag or s["tag"],action,end)
+        self.screen.update(last="new"+s["tag"],question=s["asked"],response=reply)
+        with patch("gcx.router.REPLY_GRACE",0):
+            self.router.tick()
+            self.router.tick()
+        return self.store.read()
+
+    def test_single_write_and_bounded_gemini_review_even_if_it_requests_another_check(self):
+        s=self.written()
+        self.assertIn("只返回 done",s["asked"])
+        self.assertNotIn("read|edit",s["asked"])
+        self.assertIn("同一次写入任务",self.router.desktop.send.call_args_list[0].args[2])
+        self.assertNotIn("过程中不测试",self.router.desktop.send.call_args_list[0].args[2])
+        prompt=self.router.codex.dispatch.call_args.args[1]
+        self.assertIn("忽略 Gemini 步骤",prompt)
+        self.assertIn("实施缺口",prompt)
+        self.assertEqual(prompt.count("只做一次集中检查"),1)
+        blocked=self.response("read","再次检查语法和浏览器")
+        self.assertEqual((blocked["phase"],blocked["step"]),("report",1))
+        self.assertEqual(blocked["payload"],s["payload"])
+        self.router.tick()
+        correction=self.store.read()
+        self.assertIn('action 必须为 "done"',correction["asked"])
+        self.assertNotIn(s["payload"],correction["asked"])
+        self.assertEqual(self.response("done","实现完成，浏览器未验证")["phase"],"done")
+        self.router.codex.dispatch.assert_called_once()
+
+    def test_repeated_review_request_stops_without_overwriting_receipt(self):
+        original=self.written()
+        self.response("edit","再验一遍")
+        self.router.tick()
+        s=self.response("read","我还要验收")
+        self.assertEqual(s["phase"],"error")
+        self.assertIn("拦截重复验收",s["detail"])
+        self.assertEqual(s["payload"],original["payload"])
+        self.router.codex.dispatch.assert_called_once()
+
+    def test_real_implementation_gap_can_be_addressed_within_existing_permissions(self):
+        s=self.written("已生成页面\n实施缺口：导航点击后错误跳转，需要修复。")
+        self.assertNotIn("只返回 done",s["asked"])
+        s=self.response("edit","修复导航跳转")
+        self.assertEqual((s["phase"],s["step"]),("run",1))
+        self.assertEqual(s["approval"],s["tag"])
+
+    def test_changed_brief_is_not_swallowed_by_final_review(self):
+        self.written()
+        self.action("steer",text="新增打印按钮")
+        s=self.response("done","已完成早先需求")
+        self.assertEqual(s["phase"],"report")
+        with patch("gcx.state.time.time",return_value=s["instruction_after"]):
+            self.router.tick()
+        self.assertIn("新增打印按钮",self.store.read()["asked"])
+        s=self.response("edit","新增打印按钮",plan=["加按钮"],checks=["可打印"])
+        self.assertEqual(s["phase"],"run")
+
+    def test_format_correction_once_preserves_approval_and_never_echoes_broken_content(self):
+        self.action("submit",text="创建维护页",collaborate=True)
+        self.router.tick()
+        before=self.store.read()
+        self.assertIn("按 JSON 转义",before["asked"])
+        correction=self.malformed()
+        self.assertEqual(correction["phase"],"report")
+        self.assertNotIn("approval",correction)
+        self.router.tick()
+        s=self.store.read()
+        self.assertNotEqual(before["tag"],s["tag"])
+        self.assertIn("重新序列化",s["asked"])
+        self.assertNotIn("charset",s["asked"])
+        self.assertNotIn(before["goal"],s["asked"])
+        step=self.response("edit","创建维护页",plan=["静态页面"],checks=["标题正确"])
+        self.assertEqual((step["phase"],step["step"]),("approve",0))
+        self.assertNotIn("reply_fix",step)
+        self.router.codex.dispatch.assert_not_called()
+
+    def test_format_correction_is_not_consent_and_cannot_change_action(self):
+        self.action("submit",text="做面板",execution={"strategy":"deep"},permission="task")
+        self.router.tick()
+        self.malformed("ask")
+        self.router.tick()
+        bad=self.response("edit","写入",plan=["越过确认"],checks=["修改"])
+        self.assertEqual(bad["phase"],"error")
+        self.assertIn("格式无效",bad["detail"])
+        self.assertEqual(self.router.desktop.send.call_count,2)
+        self.router.codex.dispatch.assert_not_called()
+
+    def test_repeated_or_wrong_turn_format_errors_do_not_loop(self):
+        self.action("submit",text="做面板",collaborate=True)
+        self.router.tick()
+        self.malformed()
+        self.router.tick()
+        s=self.malformed()
+        self.assertEqual(s["phase"],"error")
+        self.assertIn("格式无效",s["detail"])
+        self.assertNotIn("超时",s["detail"])
+        self.assertTrue(self.app.snapshot()["canRecheck"])
+        self.action("recheck")
+        with patch("gcx.router.REPLY_GRACE",0):
+            self.router.tick()
+            self.router.tick()
+        self.assertEqual(self.router.desktop.send.call_count,2)
+        self.action("submit",text="新任务",collaborate=True)
+        self.router.tick()
+        self.assertNotIn("reply_fix",self.store.read())
+        s=self.malformed(tag='0'*16)
+        self.assertEqual(s["phase"],"error")
+        self.assertEqual(self.router.desktop.send.call_count,3)
+        self.router.codex.dispatch.assert_not_called()
+
+    def test_malformed_final_review_uses_a_fresh_done_only_turn_without_redispatch(self):
+        self.written()
+        self.assertEqual(self.malformed("done")["phase"],"report")
+        self.router.tick()
+        s=self.response("done","已实现，未验证")
+        self.assertEqual(s["phase"],"done")
+        self.router.codex.dispatch.assert_called_once()
+
+    def test_correction_does_not_follow_another_chat_turn_or_accept_duplicate_keys(self):
+        self.action("submit",text="做面板",collaborate=True)
+        self.router.tick()
+        self.malformed()
+        self.screen.update(last="different",question="another user message")
+        with self.assertRaises(RuntimeError):
+            self.router.tick()
+        self.router.desktop.send.assert_called_once()
+        self.router.codex.dispatch.assert_not_called()
+        with self.assertRaises(ValueError):
+            interpret('{"gcx":"t","action":"ask","action":"edit","text":"ok"}',"t")
+
+    def test_deep_read_discuss_confirm_execute_and_review_the_same_choice(self):
+        self.action("submit",text="管理多个项目",collaborate=True,model="Helium",permission="task",
+                    execution=dict(strategy="deep",effort="high"))
+        self.router.tick()
+        self.assertIn("2 至 3 种",self.store.read()["asked"])
+        self.assertIn("不可缺少的实现细节",self.store.read()["asked"])
+        self.assertIn("各方案保持相同功能范围",self.store.read()["asked"])
+        self.assertIn("示例展示",self.store.read()["asked"])
+        read=self.response("read","查现有列表",plan=["临时调查"],checks=["调查回执"])
+        self.assertEqual(read["phase"],"run")
+        self.assertNotIn("plan",read)
+        self.router.codex.dispatch.return_value=dict(codex_response="可以复用列表",codex_session_id="test")
+        self.router.tick()
+        self.assertIn("只调查",self.router.codex.dispatch.call_args.args[1])
+        self.router.tick()
+        self.assertIn("深度协作",self.store.read()["asked"])
+        q=self.response("ask","A 时间线，B 复用列表，推荐 B。")
+        self.assertEqual(q["phase"],"question")
+        self.assertTrue(q["proposal"])
+        self.action("reply",text="B 能加等待项吗？")
+        self.router.tick()
+        self.assertIn("先回答用户疑问",self.store.read()["asked"])
+        self.assertIn("可选扩展",self.store.read()["asked"])
+        self.assertIn("上次提案是候选",self.store.read()["asked"])
+        self.assertNotIn("各方案保持相同功能范围",self.store.read()["asked"])
+        self.response("ask","能，建议项目列表加等待项。",proposal=True)
+        with self.assertRaises(ValueError):
+            self.action("reply",tag=q["tag"],text="stale",confirmPlan=True)
+        self.action("reply",text="选 B，加入等待项，不要弹窗",confirmPlan=True)
+        restored=Store(self.work,self.store.home).read()
+        self.assertEqual(restored["discussion"]["stage"],"confirmed")
+        self.assertNotIn("approval",restored)
+        self.router.tick()
+        self.assertNotIn("2 至 3 种",self.store.read()["asked"])
+        self.assertIn("不代表接受额外功能",self.store.read()["asked"])
+        s=self.response("edit","按项目展示等待项",plan=["复用项目列表"],checks=["点击等待项原地打开"])
+        self.assertEqual(s["phase"],"run")
+        self.router.codex.dispatch.return_value=dict(codex_response="已实现列表并验证点击行为")
+        self.router.tick()
+        called=self.router.codex.dispatch.call_args
+        self.assertEqual((called.args[0],called.kwargs["effort"],called.kwargs["session"]),("workspace-write","high","test"))
+        self.assertIn("不要弹窗",called.args[1])
+        self.assertIn("失败场景",called.args[1])
+        self.assertIn("不得擅加",called.args[1])
+        self.router.tick()
+        review=self.store.read()["asked"]
+        for term in ("逐条验收","不要弹窗","点击等待项原地打开","剩余风险"):
+            self.assertIn(term,review)
+        self.assertNotIn("2 至 3 种",review)
+        self.assertEqual(self.response("done","已完成")["phase"],"done")
+        self.assertEqual(self.router.codex.dispatch.call_count,2)
+        self.assertTrue(all(c.kwargs["model"]=="Helium" for c in self.router.desktop.send.call_args_list))
+
+    def test_deep_blocks_direct_edits_and_discussion_is_not_consent(self):
+        self.action("submit",text="做个首页",execution={"strategy":"deep"},permission="task")
+        edit=dict(plan=["做首页"],checks=["能打开"])
+        self.router.tick()
+        first=self.response("edit",**edit)
+        self.assertEqual(first["phase"],"report")
+        self.assertNotIn("approval",first)
+        self.router.tick()
+        self.assertIn("跳过了方案讨论",self.store.read()["asked"])
+        second=self.response("edit",**edit)
+        self.assertEqual(second["phase"],"question")
+        self.assertTrue(second["proposal"])
+        self.assertIn("能打开",second["request"])
+        self.action("reply",text="为什么这样做？")
+        self.router.tick()
+        self.assertEqual(self.response("edit",**edit)["phase"],"report")
+        self.router.tick()
+        self.response("ask","建议做单页。",proposal=True)
+        self.action("reply",text="就这样做",confirmPlan=True)
+        self.router.tick()
+        self.assertEqual(self.response("edit")["phase"],"report")
+        self.router.tick()
+        self.assertEqual(self.response("edit",**edit)["phase"],"run")
+        self.action("steer",text="改为商品详情页")
+        s=self.store.read()
+        self.assertEqual(s["discussion"]["stage"],"open")
+        self.assertNotIn("approval",s)
+        self.assertNotIn("plan",s)
+        self.router.codex.dispatch.assert_not_called()
+
+    def test_deep_clarification_is_not_a_proposal_and_planning_can_finish(self):
+        self.action("submit",text="先做规划",collaborate=True,execution={"strategy":"deep"})
+        self.router.tick()
+        self.response("ask","主要给谁用？",proposal=False)
+        self.assertFalse(self.app.snapshot()["proposal"])
+        with self.assertRaises(ValueError):
+            self.action("reply",text="同意",confirmPlan=True)
+        self.action("reply",text="内部使用，先给建议")
+        self.router.tick()
+        self.assertIn("内部使用",self.store.read()["asked"])
+        self.assertEqual(self.response("done","以下是方案")["phase"],"done")
+        self.router.codex.dispatch.assert_not_called()
+        for obj in (dict(action="ask",proposal="yes"),dict(action="edit",proposal=True),dict(action="done",proposal=False)):
+            with self.assertRaises(ValueError):
+                interpret(json.dumps(dict(gcx="x",text="test",**obj)),"x")
+
+    def test_decisions_and_followup_instructions_keep_their_order_after_restart(self):
+        self.action("submit",text="做个项目列表",execution={"strategy":"deep"})
+        self.router.tick()
+        self.response("ask","A 两列，B 三列，建议 B。",proposal=True)
+        self.action("reply",text="用三列",confirmPlan=True)
+        self.router.tick()
+        self.assertEqual(self.response("edit",plan=["排版"],checks=["列表可见"])["phase"],"approve")
+        self.action("steer",text="改用两列")
+        s=self.store.read()
+        with patch("gcx.state.time.time",return_value=s["instruction_after"]):
+            self.router.tick()
+        question=self.response("ask","建议宽屏两列，窄屏一列。",proposal=True)
+        self.router.recover()
+        reopened=Store(self.work,self.store.home)
+        self.assertEqual(reopened.read()["request"],question["request"])
+        self.assertEqual(reopened.status()["proposal_tag"],question["tag"])
+        self.action("reply",text="同意，手机单列",confirmPlan=True)
+        self.router.tick()
+        proposed=self.store.read()["asked"]
+        final=self.response("edit","按新布局开发",plan=["宽屏并排窄屏堆叠"],checks=["390px 宽只有一栏"])
+        self.assertEqual(final["phase"],"approve")
+        for msg in (proposed,task_prompt(final)):
+            self.assertLess(msg.index("用三列"),msg.index("改用两列"))
+            self.assertLess(msg.index("改用两列"),msg.index("同意，手机单列"))
+            self.assertEqual(msg.count("改用两列"),1)
+        self.router.codex.dispatch.assert_not_called()
+
+    def test_long_reply_does_not_discard_the_open_proposal(self):
+        self.action("submit",text="做个面板",execution={"strategy":"deep"})
+        self.router.tick()
+        self.response("ask","采用哪种方向？",proposal=True)
+        before=self.store.read()
+        with self.assertRaisesRegex(ValueError,"too long"):
+            self.action("reply",text="\x01"*2800,confirmPlan=True)
+        self.assertEqual(before,self.store.read())
+        self.action("reply",text="采用 B",confirmPlan=True)
+        self.assertEqual(self.store.read()["discussion"]["stage"],"confirmed")
+
+    def test_plan_feedback_preserves_a_saved_review(self):
+        self.action("submit",text="做首页",permission="task",execution={"strategy":"deep"})
+        self.router.tick()
+        self.response("ask","A 或 B？",proposal=True)
+        self.action("reply",text="A，保留导航",confirmPlan=True)
+        self.router.tick()
+        self.response("edit","实现首页",plan=["保留导航"],checks=["导航可用"])
+        self.router.codex.dispatch.return_value=dict(codex_response="导航可用",codex_session_id="test")
+        self.router.tick()
+        self.router.desktop.send.side_effect=adapters.NotSubmitted(
+            "Gemini could not open in the background. Nothing was sent.")
+        self.router.tick()
+        s=self.store.read()
+        self.assertTrue(can_submit_report(s))
+        old=dict(s,asked=request(dict(s,phase="report"),s["tag"],legacy=True))
+        self.assertNotEqual(s["asked"],old["asked"])
+        self.assertTrue(can_submit_report(old))
+        self.assertFalse(can_submit_report(dict(old,payload="changed")))
+        submit_report(old,old["job"],old["tag"])
+        self.assertEqual(pending_report_draft(old),old["asked"])
+        submit_report(s,s["job"],s["tag"])
+        self.assertEqual(pending_report_draft(s),s["asked"])
+        self.assertIn("保留导航",s["asked"])
+
+    def test_only_user_can_confirm_and_dispatch_checks_the_gate_again(self):
+        self.action("submit",text="开发项目",permission="task",execution={"strategy":"deep"})
+        self.router.tick()
+        self.response("ask","比较两个选择",proposal=True)
+        for invalid in (1,"yes",{}):
+            with self.assertRaises(ValueError):
+                self.action("reply",text="A",confirmPlan=invalid)
+        with self.store.update() as s:
+            s.update(phase="run",approval=s["tag"],mode="workspace-write")
+        self.assertEqual(self.router.run_step(self.store.read()),"已停止")
+        self.router.codex.dispatch.assert_not_called()
+        self.assertEqual(self.store.read()["step"],0)
 
     def test_old_pending_note_reconciles_only_from_exact_archived_turn_without_replay(self):
         report="项目现状：入口 shop/index.html\n开发进度：源码修改完成，待Gemini验收。\n未解决问题：首屏待验证"
@@ -110,11 +458,11 @@ class Collaboration(unittest.TestCase):
         self.assertEqual(self.response("edit")["phase"],"error")
         self.router.codex.dispatch.assert_not_called()
 
-    def test_fast_and_read_only(self):
-        self.action("submit",text="inspect",permission="read",visual=True,collaborate=True,execution={"strategy":"fast"})
+    def test_deep_read_only_and_invalid_plans(self):
+        self.action("submit",text="inspect",permission="read",visual=True,collaborate=True,execution={"strategy":"deep"})
         self.assertFalse(self.store.read().get("visual"))
         self.router.tick()
-        self.assertNotIn("自主规划",self.store.read()["asked"])
+        self.assertNotIn("首次修改前必须用 ask",self.store.read()["asked"])
         self.assertEqual(self.response("edit",plan=["bad"],checks=["bad"])["phase"],"error")
         self.router.codex.dispatch.assert_not_called()
         for fields in [dict(plan=["one"]),dict(plan=["one"],checks=[]),dict(plan="x",checks=["x"]),

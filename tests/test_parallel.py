@@ -105,6 +105,9 @@ class ParallelTests(unittest.TestCase):
             path.mkdir(parents=True)
             with Store(path,self.home).update() as s:
                 s.update(self.screen.add(path.name))
+                # These temporary projects have no live external handoff. Avoid
+                # launching a real bridge reader during unrelated scheduler tests.
+                s["sync_progress"]=False
             self.paths[name]=path
         return self.paths[name]
 
@@ -126,6 +129,31 @@ class ParallelTests(unittest.TestCase):
                                                       codex_response="report-"+name)
         self.act("submit",text="goal-"+name,permission="read",model=model)
         return p
+
+    def test_progress_scan_precedes_first_send_without_holding_a_slot(self):
+        p=self.app.current
+        release=threading.Event()
+        self.addCleanup(release.set)
+        def read():
+            release.wait(5)
+            return dict(last_sender="codex",updated_at="2027-01-01T00:00:00Z",
+                        recent_history=[dict(sender="codex",action="push")],
+                        latest_summary="已完成收据验证\n新增需求：导出收据")
+        p.router.codex=Mock()
+        p.router.codex.pull.side_effect=read
+        p.router.codex.dispatch.return_value=dict(codex_session_id="thread",codex_response="checked")
+        self.act("setProgressSync",enabled=True)
+        self.act("submit",text="检查项目",permission="read")
+        self.until(lambda:p.sync_read is not None)
+        self.assertNotIn(p,self.app.scheduler.admitted)
+        self.assertFalse(self.screen.sent)
+        release.set()
+        self.until(lambda:p.store.read()["phase"]=="done")
+        first=self.screen.sent[0][1]
+        self.assertEqual(first.count("已完成收据验证"),1)
+        self.assertNotIn("导出收据",first)
+        self.assertEqual(len(p.store.read()["progress_lines"]),1)
+        self.assertNotIn("external_progress",p.store.read())
 
     def until(self,condition,seconds=6):
         deadline=time.monotonic()+seconds
@@ -1087,7 +1115,7 @@ class ParallelTests(unittest.TestCase):
             self.until(lambda:all(p.store.read()["phase"]=="done" for p in projects),12)
             for p in projects:
                 self.assertEqual(p.store.read()["session"],"cx-"+p.name)
-                self.assertEqual(p.router.codex.handoff(),"上次进展  checked-"+p.name)
+                self.assertEqual(p.router.codex.pull()["latest_summary"],"checked-"+p.name)
 
     def test_task_session_is_reused_only_within_one_job_and_wrong_report_is_rejected(self):
         p=self.app.current

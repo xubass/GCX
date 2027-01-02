@@ -7,7 +7,9 @@ from .codex_model import _home, cli_default
 
 
 EFFORTS = ("low","medium","high","xhigh","max")
-STRATEGIES = {
+STRATEGIES = ("standard", "deep")
+# Older tasks and saved report drafts require their exact original prompts.
+LEGACY_STRATEGIES = {
     "fast": "快速。直接完成必要改动，最后只检查最关键的使用路径。",
     "standard": "标准。按用户目标实现，在交付前集中检查核心功能。",
     "deep": "深度。先考虑架构、风险和边界，交付前将必要的边界检查合并到同一轮。",
@@ -37,14 +39,15 @@ def model_catalog():
     return models
 
 
-def options(value=None):
+def options(value=None, *, saved=False):
     if value is None:
         value = {}
     if not isinstance(value,dict) or set(value)-{"model","effort","strategy"}:
         raise ValueError("Invalid Codex options.")
     model, effort, strategy = (value.get("model","auto"),value.get("effort","auto"),
                                value.get("strategy","standard"))
-    if (not isinstance(model,str) or not isinstance(strategy,str) or strategy not in STRATEGIES
+    if (not isinstance(model,str) or not isinstance(strategy,str)
+            or (strategy not in STRATEGIES and not (saved and strategy=="fast"))
             or effort not in ("auto",*EFFORTS)):
         raise ValueError("Invalid Codex options.")
     catalog = model_catalog()
@@ -57,7 +60,7 @@ def options(value=None):
 
 
 def resolve(job):
-    choice = options(job.get("execution"))
+    choice = options(job.get("execution"), saved=True)
     model = choice["model"]
     level = choice["effort"]
     if level=="auto":

@@ -18,7 +18,7 @@ from .codex_model import cli_default, session_model
 from .execution import model_catalog
 from .instance import ProjectLock
 from .maintenance import Maintenance
-from . import installation, onboarding, storage, updater, vision, viewports
+from . import installation, knowledge, onboarding, progress, storage, updater, vision, viewports
 from .outputs import MAX_FILES, open_output, original_prompt, public_result, task_files
 from .presentation import as_events, english
 from .previews import task_images
@@ -51,6 +51,9 @@ class Project:
         self.name = project_name(store.path)
         self.pending = self.candidate = self.operation = None
         self.linked = self.importing = self.verified = False
+        self.progress_hint = self.progress_preview = None
+        self.progress_read = None
+        self.sync_read = self.synced_job = None
         self.restore = False
         self.await_status = 0
         self.started = False
@@ -337,7 +340,8 @@ class Project:
                 last.setdefault("codexModel",model)
         busy = self.pending[0] if self.pending and self.pending[0] not in {"tick","codex"} else ""
         return dict(path=self.store.path,name=self.name,events=records,historyBefore=self.history_before,
-                    planning=s.get("planning",False),visual=s.get("visual",False),
+                    planning=s.get("planning",False),proposal=s["phase"]=="question" and bool(s.get("proposal")),
+                    visual=s.get("visual",False),
                     visualBatch=s.get("review_images",{}).get("batch"),
                     sendingPictures=s["phase"]=="sending" and bool(s.get("outgoing")),
                     inputMode="chat" if self.chat_mode else "work",
@@ -356,6 +360,8 @@ class Project:
                     execution=s.get("execution"),preferredExecution=s.get("preferred_execution"),
                     requestedCodex=s.get("requested_codex"),
                     importing=self.importing, error=self.error,
+                    syncProgress=s.get("sync_progress",False), memoryEnabled=s.get("use_memory",True),
+                    progressHint=self.progress_hint if not self.chat_mode and s["phase"] in FINAL else None,
                     previewAvailable=bool(self.router.local_preview(s)),
                     maxSteps=step_limit(s) if s["phase"] not in FINAL else MAX_STEPS,
                     active=s["phase"] not in FINAL,permission=permission(s),
@@ -399,6 +405,15 @@ class Project:
         cmd = args["cmd"]
         if args.get("path") != self.store.path:
             raise ValueError("The selected project changed. Please check the folder.")
+        if cmd=="setProgressSync":
+            with self.store.update() as s:
+                if type(args.get("enabled")) is not bool or not s.get("use_memory",True):
+                    raise ValueError(progress.STALE)
+                s["sync_progress"] = args["enabled"]
+                if not args["enabled"]:
+                    knowledge.revoke_auto_progress(s)
+            self.progress_hint = None
+            return
         if cmd=="confirmVisual":
             # The previous UI promised to keep even the receipt local until
             # approval. Honor that once, including interrupted manual previews.
@@ -501,7 +516,7 @@ class Project:
                     self._chat_error("Chat stopped.")
                     self._clear_chat()
             return
-        if self.chat_mode and cmd in {"submit","queue","steer","withdrawInstruction","reply","import","approve","startNext","submitReport"}:
+        if self.chat_mode and cmd in {"submit","queue","steer","withdrawInstruction","reply","approve","startNext","submitReport"}:
             raise ValueError("Switch to Work to manage tasks.")
         if cmd=="withdrawInstruction":
             text = self.store.withdraw_instruction(args.get("job"), args.get("id"))
@@ -582,8 +597,13 @@ class Project:
                     access = args.get("permission","ask")
                     # Only planning needs a client capable of displaying acceptance criteria.
                     capable = args.get("collaborate") is True
-                    workflow = dict(planning=s.get("autoplan",capable),
+                    workflow = dict(planning=capable or s.get("autoplan",False),
                                     visual=args.get("visual") is True and access!="read")
+                    if "externalProgress" in args:
+                        item = self.progress_preview
+                        if not item or item["id"]!=args["externalProgress"] or item["id"] in s.get("progress_used",[]):
+                            raise ValueError(progress.STALE)
+                        workflow["external_progress"] = item
                     if workflow["visual"]:
                         workflow["visual_target"]=viewports.validate(args.get("visualTarget","auto"))
                     if pictures:
@@ -592,6 +612,8 @@ class Project:
                         queue_followup(s,args["text"],access,model=model,execution=execution,workflow=workflow)
                     else:
                         enqueue(s,args["text"],"console",access=access,model=model,execution=execution,workflow=workflow)
+                    if "externalProgress" in args and s.get("external_progress"):
+                        check_instruction_size(s)
                     s["preferred_model"] = model
                     s["preferred_execution"] = s["queue"][-1]["execution"] if cmd=="queue" and s.get("queue") else s["execution"]
                 elif cmd=="startNext":
@@ -604,7 +626,8 @@ class Project:
                         raise ValueError("This task changed. Check its current state before continuing.")
                     if cmd=="approve" and (not s.get("tag") or s["tag"]!=args.get("tag")):
                         raise ValueError("The request changed. Review the latest edit before approving.")
-                    control(s,cmd,args.get("text",""),expected=args["job"])
+                    control(s,cmd,args.get("text",""),expected=args["job"],
+                            confirm_plan=args.get("confirmPlan",False))
                 if cmd in {"steer","reply"}:
                     check_instruction_size(s)
             if cmd=="cancel":
@@ -621,7 +644,10 @@ class Project:
             if cmd=="steer":
                 self.emit("instructionAdded",path=self.store.path,job=s["job"],text=args["text"])
             if cmd in ("submit","reply","queue"):
-                extra = dict(taskSubmitted=True,path=self.store.path) if cmd!="reply" and (capable or pictures or args.get("visual")) else {}
+                if cmd!="reply":
+                    self.progress_hint = self.progress_preview = None
+                    self.importing = False
+                extra = dict(taskSubmitted=True,path=self.store.path) if cmd!="reply" and (capable or pictures or args.get("visual") or "externalProgress" in args) else {}
                 self.emit("submitted",job=s["job"],text=args["text"],**extra)
             if self.pending and self.pending[0]=="autoConnect":
                 self.connect_request.update(job=s["job"],phase=s["phase"])
@@ -667,10 +693,6 @@ class Project:
             self.defer("bind",self.router.desktop.bind,view,self.stop)
         elif cmd == "disconnect":
             self.disconnect()
-        elif cmd == "import":
-            if self.store.read()["phase"] not in FINAL:
-                raise ValueError("Finish the current task before adding context.")
-            self.importing = True
         elif cmd == "clearError":
             self.error = ""
         else:
@@ -919,8 +941,6 @@ class Project:
                             if s["chat"]!=chat:
                                 raise ValueError("Open the saved project chat in Gemini and retry.")
                             recheck(s,job,tag)
-            elif action=="import":
-                self.emit("summary",text=result)
             elif self.linked:
                 if action=="tick":
                     self.next_tick = time.monotonic()+self.poll_delay(result)
@@ -961,11 +981,8 @@ class Project:
                 self.linked = False
                 self.stop.set()
             self.watch_after_failure(action,e)
-            if action=="import":
-                self.emit("error",message=english(e))
-            else:
-                self.error = english(reason)
-                self.store.link(reason[:120])
+            self.error = english(reason)
+            self.store.link(reason[:120])
         finally:
             if action in {"autoConnect","reconnect"} and not self.pending:
                 self.recheck_after_connect = None
@@ -974,8 +991,6 @@ class Project:
                 if self.stop.is_set():
                     self.release_window()
                     self.emit("toast",message="Connection cancelled. The previous binding was kept.")
-            if action=="import":
-                self.importing=False
         return True
 
 
@@ -1049,6 +1064,7 @@ class Console:
                 project.lock.close()
             raise
         self.projects[store.key] = self.current = project
+        self.progress_scan = None
         self.image_page = None
         self.file_page = None
         if self.file_request:
@@ -1115,6 +1131,9 @@ class Console:
             self.maintenance.handle(args)
             return
         if self.maintenance.restart:
+            return
+        if cmd in ("import", "checkProgress", "dismissProgress"):
+            self.external_progress(args)
             return
         if cmd == "setup":
             if args.get("path") != self.store.path:
@@ -1288,6 +1307,123 @@ class Console:
         rows = self.store.read_projects(self.projects)
         return {p:rows[key] for key,p in self.projects.items()}
 
+    def external_progress(self, args):
+        """Only a click can request a preview. Background reads never occupy a task slot."""
+        p = self.current
+        manual = args["cmd"]=="import"
+        if args.get("path")!=p.store.path or p.chat_mode:
+            if manual:
+                raise ValueError(progress.STALE)
+            return
+        state = p.store.read()
+        if state["phase"] not in FINAL or args.get("job")!=state["job"]:
+            if manual:
+                raise ValueError("Finish the current task before adding context.")
+            return
+        if args["cmd"]=="dismissProgress":
+            if any(item and args.get("id")==item["id"] for item in (p.progress_hint,p.progress_preview)):
+                with p.store.update() as s:
+                    s["progress_dismissed"] = args["id"]
+                p.progress_hint = p.progress_preview = None
+            return
+        if not manual and (not state.get("use_memory", True) or state.get("sync_progress") is False):
+            p.progress_hint = None
+            return
+        if manual:
+            p.importing = True
+        if not p.progress_read:
+            future = self.local_pool.submit(p.router.codex.pull)
+            p.progress_read = state["job"], future
+            future.add_done_callback(lambda _: self.scheduler.wake())
+
+    def poll_progress(self, p):
+        if not p.progress_read or not p.progress_read[1].done():
+            return False
+        job, future = p.progress_read
+        manual = p.importing
+        p.progress_read = None
+        p.importing = False
+        p.progress_hint = None
+        if p is not self.current or p.chat_mode:
+            return False
+        state = p.store.read()
+        if state["job"]!=job or state["phase"] not in FINAL:
+            # An idle scan that lost a race with a task/recheck changed no UI.
+            # Do not postpone scheduling the next desktop read for this result.
+            return manual
+        try:
+            item = progress.preview(future.result(), state)
+        except Exception as exc:
+            if manual:
+                message = str(exc) if str(exc) in (progress.EMPTY,progress.KNOWN,progress.UNSAFE) else "Could not read external progress for this project."
+                p.emit("toast", message=message)
+            return True
+        auto = progress.automatic(item) if state.get("sync_progress") else None
+        if (item["suggest"] and state.get("use_memory", True) and state.get("sync_progress") is not False
+                and (not auto or auto["partial"])):
+            p.progress_hint = {key:item[key] for key in ("id","source","at")}
+        if manual:
+            p.progress_preview = item
+            p.emit("progressPreview", path=p.store.path, job=job, id=item["id"], source=item["source"],
+                   at=item["at"], text=progress.describe(item["fields"]),
+                   automatic=bool(auto and state.get("use_memory",True)))
+        return True
+
+    @staticmethod
+    def needs_progress(s):
+        return (s["phase"]=="queued" and s.get("auto_progress") and s.get("sync_progress")
+                and s.get("remember") and s.get("use_memory",True) and not s.get("external_progress")
+                and not s.get("step") and not s.get("paused"))
+
+    def sync_progress(self, states):
+        """Check Work projects locally. Re-read on task start, including queued work."""
+        current = self.current
+        state = states[current]
+        if current.chat_mode or current.recheck_after_connect or state["phase"] not in FINAL:
+            self.progress_scan = None
+        elif current.started or state.get("sync_progress"):
+            key = (current, state["job"], state.get("sync_progress"), state.get("use_memory",True))
+            if self.progress_scan!=key:
+                self.progress_scan = key
+                self.external_progress(dict(cmd="checkProgress", path=current.store.path, job=state["job"]))
+
+        for p,s in states.items():
+            if not self.needs_progress(s) or s["job"]==p.synced_job:
+                if p.sync_read:
+                    p.sync_read[1].cancel()
+                    p.sync_read = None
+                continue
+            if not p.sync_read or p.sync_read[0]!=s["job"]:
+                future = self.local_pool.submit(p.router.codex.pull)
+                p.sync_read = s["job"], future, time.monotonic()+4
+                future.add_done_callback(lambda _: self.scheduler.wake())
+            job, future, deadline = p.sync_read
+            if not future.done() and time.monotonic()<deadline:
+                continue
+            p.sync_read = None
+            p.synced_job = job
+            if not future.done():
+                future.cancel()
+                continue
+            try:
+                data = future.result()
+            except Exception:
+                # Optional local context must never prevent a task from starting.
+                continue
+            with p.store.update() as live:
+                if live["job"]!=job or not self.needs_progress(live):
+                    continue
+                try:
+                    item = progress.automatic(progress.preview(data,live))
+                    if item:
+                        candidate = dict(live)
+                        progress.attach(candidate,item)
+                        check_instruction_size(candidate)
+                        live.update(candidate)
+                        states[p] = live
+                except (ValueError,TypeError,AttributeError,KeyError):
+                    continue
+
     def snapshot(self):
         states = self.states()
         if time.monotonic()>=self.check_default:
@@ -1379,6 +1515,8 @@ class Console:
                 self.emit("taskImages",**self.image_page)
         changed = False
         for p in self.projects.values():
+            if self.poll_progress(p):
+                changed = True
             if p.poll():
                 changed = True
             if p.suspend_idle_retry(p is self.current):
@@ -1386,7 +1524,9 @@ class Console:
         if self.maintenance.restart:
             return self.maintenance.advance() or changed
         if not changed:
-            self.scheduler.schedule(self.current,self.states())
+            states = self.states()
+            self.sync_progress(states)
+            self.scheduler.schedule(self.current,states)
         # Give connections and messages priority. Codex quota is independent.
         if self.setup.phase not in ("checking", "welcome"):
             self.usage.refresh(desktop_busy=bool(self.current.watch_reason and not self.current.chat_mode)

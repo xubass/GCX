@@ -39,7 +39,7 @@ def inputs():
     yield from (ROOT / name for name in ("console.pyw", "gcxctl.py", "gcx_dispatch.py"))
     # Only the reviewed runtime files, never a developer's skill or account directory.
     yield from (ROOT / "components" / name for name in ("bridge.py", "delegate.py", "oil-delegate.LICENSE"))
-    for folder, suffixes in (("gcx", {".py"}), ("ui", {".js", ".html", ".css", ".svg", ".ico", ".txt"}),
+    for folder, suffixes in (("gcx", {".py", ".cjs"}), ("ui", {".js", ".html", ".css", ".svg", ".ico", ".txt"}),
                              ("skills/gcx", {".md", ".yaml"})):
         for item in (ROOT / folder).rglob("*"):
             if item.is_file() and item.suffix in suffixes and not item.name.startswith("."):
@@ -148,7 +148,7 @@ def build_app(directory, version, source_hash, trial):
     for file in inputs():
         if file.suffix in (".py", ".pyw"):
             compile(file.read_bytes(), file.name, "exec")
-        if node and file.suffix == ".js":
+        if node and file.suffix in (".js", ".cjs"):
             subprocess.run([node, "--check", file], check=True)
         dest = bundle / file.relative_to(ROOT)
         dest.parent.mkdir(exist_ok=True, parents=True)

@@ -86,9 +86,10 @@ function closeModal(cancel=true) {
     if(modal.contains($("toast")))document.body.append($("toast"));
     delete modal.dataset.image;
   }
-  if (modal.dataset.preview) {
+  if (modal.dataset.preview || modal.dataset.progress) {
     $("modalBody").replaceChildren();
     delete modal.dataset.preview;
+    delete modal.dataset.progress;
   }
   if(cancel && f) f();
 }
@@ -566,17 +567,21 @@ function nextModel() {
 const executionDefaults={model:"auto",effort:"auto",strategy:"standard"};
 function nextExecution(){
   const choice=replyMode(s)?s.execution:executionChoices.get(s.path)||s.preferredExecution;
-  return {...executionDefaults,...choice};
+  const next={...executionDefaults,...choice};
+  if(!replyMode(s)&&next.strategy==="fast")next.strategy="standard";
+  return next;
 }
 function effortLabels(){
   return {auto:t("Automatic"),low:t("Low"),medium:t("Medium"),high:t("High"),xhigh:t("Extra high"),max:t("Maximum")};
 }
 function strategyOptions(){
   return {
-    fast:[t("Fast"),t("Prioritize a usable result. Check only the essential path at the end."),"clock"],
-    standard:[t("Standard"),t("Implement the requested features and check core behavior once at the end."),"settings-2"],
-    deep:[t("Deep"),t("Consider risks and edge cases. Include them in the single final check."),"workflow"]
+    standard:[t("Standard"),t("Gemini recommends an approach and asks about choices that affect the result."),"settings-2"],
+    deep:[t("Deep"),t("Gemini compares approaches. Choose, combine or revise them before Codex makes changes."),"workflow"]
   };
+}
+function strategyName(choice){
+  return choice.strategy==="fast"?t("Fast (legacy)"):strategyOptions()[choice.strategy||"standard"][0];
 }
 function executionName(choice){
   const model=choice.model==="auto"?"Codex":choice.model;
@@ -593,7 +598,7 @@ function strategies(){
   const path=s.path,choice=nextExecution();
   const list=el("section","permission-list");
   list.setAttribute("role","menu");
-  list.setAttribute("aria-label",t("Execution strategy"));
+  list.setAttribute("aria-label",t("Collaboration mode"));
   for(const [key,[name,description,glyph]] of Object.entries(strategyOptions())){
     const active=key===choice.strategy;
     const row=option(glyph,name,description,()=>saveExecution(path,{...choice,strategy:key}),active);
@@ -603,9 +608,9 @@ function strategies(){
     list.append(row);
   }
   list.onkeydown=moveChoice;
-  const notes=[info(t("Codex checks once at the end. Gemini makes the final assessment."),"small")];
+  const notes=[info(t("Gemini plans and reviews. Codex investigates and implements the agreed changes."),"small")];
   if(s.active)notes.push(info(t("Changes apply to your next task."),"small"));
-  show(t("Execution strategy"),[list,...notes]);
+  show(t("Collaboration mode"),[list,...notes]);
   list.querySelector("[aria-checked=true]").focus({preventScroll:true});
 }
 function chatModelName(model){
@@ -697,7 +702,7 @@ function modelControls(panel){
     summary.setAttribute("aria-label",t("Choose model")+" · "+text);
     summary.title=codex&&model==="auto"?t("CLI default")+" · "+subtitle:title+" · "+subtitle;
     slider.setAttribute("aria-valuetext",text);
-    slider.title=codex?(key==="auto"?t("Auto uses low effort in Fast, Gemini’s suggestion in Standard and extra high effort in Deep."):
+    slider.title=codex?(key==="auto"?t("Auto uses Gemini’s suggestion in Standard and extra high effort in Deep."):
       t("Manual reasoning effort overrides the strategy for this task.")):description;
     track.style.setProperty("--fraction",index/Math.max(1,steps.length-1));
   }
@@ -796,8 +801,8 @@ function updateAccess() {
   selector.disabled=saving||replyMode(s);
   const choice=nextExecution();
   $("codexLabel").textContent=executionName(choice);
-  $("strategyLabel").textContent=strategyOptions()[choice.strategy][0];
-  for(const [id,label] of [["codexChoice",t("Codex execution model")],["strategyChoice",t("Execution strategy")]]){
+  $("strategyLabel").textContent=strategyName(choice);
+  for(const [id,label] of [["codexChoice",t("Codex execution model")],["strategyChoice",t("Collaboration mode")]]){
     const control=$(id);
     control.disabled=saving||replyMode(s);
     control.title=label+" · "+control.textContent+(s.active&&!replyMode(s)?" · "+t("Changes apply to your next task."):"");
@@ -1279,6 +1284,7 @@ function phaseLabel(){
   if(s.cancel_after)return t("Stopping");
   if(s.paused)return t("Paused");
   if(s.recovering)return connectionLabel();
+  if(s.phase==="question"&&s.proposal)return t("Review proposal");
   if(s.active && desktopWait(s))return t("Waiting for Gemini");
   if(s.waitingSlot)return s.nested?t("Waiting for a related project"):t("Waiting for a free slot");
   if(s.phase==="running" && s.outputRevision)return t("Waiting for the Codex report");
@@ -1350,9 +1356,14 @@ function resize() {
 }
 function send(intent="") {
   if(chatMode&&s?.chatPending)return;
-  if(!s||saving||entry.disabled||$("composer").hidden||!entry.value.trim()||modal.open)return;
-  if(intent&&!working())return;
-  if(working() ? intent!=="queue"&&!canSteer() : $("send").disabled)return;
+  if(!s||saving||entry.disabled||$("composer").hidden||modal.open)return;
+  const confirmPlan=intent==="confirmPlan";
+  if(confirmPlan){
+    if(chatMode||!s.proposal||s.phase!=="question"||s.paused||selected!==s.job)return;
+  }else{
+    if(!entry.value.trim()||(intent&&!working()))return;
+    if(working() ? intent!=="queue"&&!canSteer() : $("send").disabled)return;
+  }
   if(entry.value.length>2800)return warn(t("Shorten the message to 2,800 characters."));
   if(working()&&intent!=="queue"&&draftJob!==null&&draftJob!==s.job){
     const {path,job}=s, text=entry.value;
@@ -1368,7 +1379,8 @@ function send(intent="") {
   }
   saving=true;
   if(chatMode)post("chatSubmit",{thread:selected,text:entry.value,chatModel:s.chatModel||""});
-  else if(replyMode(s))post("reply",{text:entry.value,tag:s.tag??null,step:s.step??null});
+  else if(replyMode(s))post("reply",{text:entry.value.trim()?entry.value:t("Proceed with the recommended approach."),
+    tag:s.tag??null,step:s.step??null,...(confirmPlan?{confirmPlan:true}:{})});
   else if(working()&&intent!=="queue")post("steer",{text:entry.value});
   else post(queueMode()?"queue":"submit",{text:entry.value,permission:draftAccess,model:nextModel(),
     execution:nextExecution(),...collaboration.submission()});
@@ -1458,7 +1470,7 @@ function displayQueue(hidden) {
     const access=accessOptions()[item.permission]||accessOptions().ask;
     row.dataset.access=item.permission;
     const choice=item.execution||executionDefaults;
-    row.title=[item.model||"Neon",executionName(choice),strategyOptions()[choice.strategy][0],access.title,item.text].join(" · ");
+    row.title=[item.model||"Neon",executionName(choice),strategyName(choice),access.title,item.text].join(" · ");
     row.append(el("span","position",t("Queued {n}",{n:index+1})),icon(access.icon),
       el("span","truncate",item.text),smallIcon("x",t("Remove from queue"),()=>post("unqueue",{id:item.id})));
     return row;
@@ -1585,13 +1597,15 @@ function updateComposer() {
   const busy=!!(s.busy||s.recovering);
   const waiting=desktopWait(s);
   const showReply=replyMode(s)&&!s.paused;
+  const proposal=showReply&&s.phase==="question"&&s.proposal;
   const ready=!history;
   const queue=queueMode();
   displayQueue(!ready);
   $("composer").hidden=!ready;
   entry.disabled=!ready;
   entry.readOnly=saving;
-  entry.placeholder=s.phase==="question"?t("Reply to Gemini…"):s.phase==="held"?t("Enter a summary that is safe to share…"):
+  entry.placeholder=proposal?t("Ask a question, combine options or describe your changes…"):
+      s.phase==="question"?t("Reply to Gemini…"):s.phase==="held"?t("Enter a summary that is safe to share…"):
       queue?t("Add the next task to the queue…"):
       selected?t("Describe a follow-up task…"):t("Describe a task for Gemini and Codex…");
   const sendButton=$("send");
@@ -1611,12 +1625,12 @@ function updateComposer() {
       sendButton.title=s.cancel_after?t("Stopping…"):t("Stop task");
     }
   }else{
-    sendButton.disabled=entry.disabled||saving||!hasText||(replyMode(s)&&s.paused);
-    sendButton.title=(queue?t("Add to queue"):s.linked?t("Send"):autoConnect?t("Connect and send"):t("Queue locally"))+(prefs.enter?" (Enter)":" (Ctrl+Enter)");
+    sendButton.disabled=entry.disabled||saving||s.importing||!hasText||(replyMode(s)&&s.paused);
+    sendButton.title=(proposal?t("Continue discussion"):queue?t("Add to queue"):s.linked?t("Send"):autoConnect?t("Connect and send"):t("Queue locally"))+(prefs.enter?" (Enter)":" (Ctrl+Enter)");
   }
   sendButton.setAttribute("aria-label",sendButton.title);
   $("prompts").hidden=!prefs.prompts||!!selected||hasText||$("composer").classList.contains("expanded");
-  $("import").disabled=s.importing||s.active||busy;
+  $("import").disabled=s.importing||s.active||saving;
   $("import").replaceChildren(s.importing?icon("loader-circle","spin"):icon("plus"));
   updateAccess();
   $("actionBar").hidden=true;
@@ -1640,6 +1654,11 @@ function updateComposer() {
       const id=s.queue[0].id;
       $("actionBar").append(btn(t("Start next task"),"secondary",()=>post("startNext",{id,path,job,phase})));
     }
+  } else if(proposal){
+    const turn=replyTurn(s),path=s.path;
+    actionRow(t("Send a message to keep discussing"),hasText?t("Proceed with my changes"):t("Use recommendation"),
+      ()=>{if(path===s.path&&turn===replyTurn(s))send("confirmPlan")},"message-square");
+    $("actionBar").querySelector("button").disabled=saving;
   } else if(s.phase==="held"&&!s.paused){
     actionRow(t("Step {step} finished. The report is still local.",{step:s.step}),
       s.previewAvailable?t("View local report"):null,()=>post("previewReport",{step:s.step}),"circle-alert");
@@ -1678,6 +1697,7 @@ function updateComposer() {
   if(!note.hidden){
     note.textContent=queue?(s.paused||s.cancel_after||(!s.active&&!s.queueReady)?t("New requests stay in the queue until you continue."):
         prefs.enter?t("Enter to queue  ·  Shift + Enter for a new line"):t("Ctrl + Enter to queue")):
+      proposal?t("{key} continues the discussion. Confirming a plan keeps your edit permissions.",{key:prefs.enter?"Enter":"Ctrl + Enter"}):
       s.phase==="held"?(s.previewAvailable?t("Only the summary you enter will go to Gemini."):t("Check the report in /cx before sharing a summary.")):
       s.recovering||(selected===s.job&&s.canRecheck)?t("New requests are separate tasks."):
       connecting()?waiting||t("Connecting to Gemini. Your task will start automatically."):
@@ -1729,6 +1749,7 @@ function render(){
 }
 function update(data) {
   const firstView=!s;
+  if(modal.dataset.progress && (data.path!==s?.path || data.job!==s?.job))closeModal(false);
   if(modal.dataset.image && (data.path!==s?.path || data.job!==s?.job))closeModal(false);
   if(modal.dataset.preview && (data.phase!=="held"||data.job!==s?.job||data.step!==s?.step))closeModal(false);
   const switched=s && s.path!==data.path;
@@ -1816,13 +1837,6 @@ function receive({data}) {
       ],[btn(t("Write a summary"),"primary",()=>{closeModal();entry.focus()})]);
       modal.dataset.preview="true";
       break;
-    case "summary":
-      if(chatMode)break;
-      confirmBox(t("Add /cx summary?"),[detail(data.text),info(t("Check for sensitive information before sending. You can edit this draft."),"small")],t("Add to draft"),()=>{
-        const combined=[entry.value.trim(),data.text].filter(Boolean).join("\n\n");
-        if(combined.length>2800)return warn(t("There is not enough room in this draft. Shorten the task before adding a summary."));
-        entry.value=combined;entry.focus();updateComposer();
-      });break;
     case "chatSubmitted":
       if(chatMode&&data.path===s.path){
         if(entry.value===data.text)entry.value="";
@@ -1885,7 +1899,7 @@ const actions={
   sidebar:toggleSidebar,new:newTask,search:searchTasks,browse:()=>browseFolder(),
   services,settings,help,permissions,strategies,parallel,
   live:()=>selectTask(s.job),cancel:askCancel,
-  dismiss:()=>closeModal(),import:()=>post("import"),send:()=>send(),
+  dismiss:()=>closeModal(),import:()=>collaboration.reviewProgress(),send:()=>send(),
   stopWork:askCancel,steerTask:()=>send("steer"),queueTask:()=>send("queue"),
   stopChat:b=>{
     if(!chatMode||!selected||s.chatPending!==selected||s.chatStopping)return;

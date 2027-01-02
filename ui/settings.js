@@ -271,6 +271,20 @@ function settingsView() {
     button.append(keys);
     return button;
   }
+  function projectSync() {
+    const path=s.path;
+    const title=t("Sync external progress · {name}",{name:s.name});
+    const enabled=s.memoryEnabled!==false;
+    const row=setting(title,enabled?
+      t("For new Work tasks, share recognized development facts with Gemini and Codex. Review new requests separately."):
+      t("Enable project memory to use automatic sync."),"syncProgress");
+    row.title=path;
+    const toggle=row.querySelector("input");
+    toggle.checked=enabled && !!s.syncProgress;
+    toggle.disabled=!enabled;
+    toggle.onchange=()=>post("setProgressSync",{path,enabled:toggle.checked});
+    return row;
+  }
   const connection=btn("","row",services);
   connection.id="settingsConnection";
   const caption=el("div","",t("Gemini connection"));
@@ -280,7 +294,7 @@ function settingsView() {
   const preferences=[
     ["appearance",t("Appearance"),"monitor",[themePicker(),languagePicker()]],
     ["tasks",t("Tasks"),"list-checks",[
-      outputPicker(),limitPicker(),
+      outputPicker(),limitPicker(),projectSync(),
       setting(t("Show starter prompts"),t("Display task ideas under the new task composer."),"prompts","showPrompts")
     ]],
     ["shortcuts",t("Shortcuts"),"keyboard",[
@@ -448,7 +462,7 @@ function confirmStorage(data){
 // Also match common terms that are not in the labels, in either UI language.
 const settingsKeywords={
   appearance:"外观 主题 配色 颜色 深色 浅色 暗色 亮色 语言 中文 英文 appearance theme color dark light language",
-  tasks:"任务 并行 并发 并行任务 并行数量 同时运行 自定义 自动调节 上限 输出 示例 tasks parallel concurrency concurrent projects cpu memory",
+  tasks:"任务 并行 并发 并行任务 并行数量 同时运行 自定义 自动调节 上限 输出 示例 项目记忆 同步 外部进度 tasks parallel concurrency concurrent projects cpu memory sync progress",
   shortcuts:"快捷键 按键 键盘 回车 shortcuts keyboard hotkeys enter",
   connection:"环境 检查 组件 安装 登录 连接 服务 配额 额度 用量 gemini codex connection reconnect usage quota setup install",
   storage:"数据 存储 空间 目录 路径 位置 备份 历史 迁移 缓存 移动 data storage space folder backup history move cache",

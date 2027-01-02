@@ -23,7 +23,7 @@ def exercise(browser, locale, width, height):
     path="D:/work/ecommerce"
     state=dict(type="state",path=path,name="拾物集",projects=[dict(path=path,name="拾物集",current=True)],
                linked=True, busy="", chat="GCX", error="", events=[], session="", active=False,
-               maxSteps=6, step=0, job="", phase="idle", installed=True, permission="ask")
+               maxSteps=6, step=0, job="", phase="idle", installed=True, permission="ask", progressHint=None)
     def emit(**data):
         page.evaluate("obj=>deliver(obj)",data)
         assert not errors, errors
@@ -38,6 +38,42 @@ def exercise(browser, locale, width, height):
     assert page.is_visible("#attachments")
     assert not any(label in page.inner_text("body") for label in ("Gemini 协作","Gemini workspace","项目记忆"))
     shot("work")
+    assert not page.evaluate("messages.some(m=>m.cmd==='checkProgress')")
+    page.click("[data-do=settings]")
+    page.click("#settings-tab-tasks")
+    toggle=page.locator("input[aria-describedby=setting-hint-syncProgress]")
+    assert not toggle.is_checked()
+    toggle.click()
+    assert last()["cmd"]=="setProgressSync" and last()["enabled"] and last()["path"]==path
+    page.keyboard.press("Escape")
+    assert not page.is_visible("#externalProgress")
+    page.fill("#entry","改造移动端首页")
+    item=dict(id="abc",source="Codex",at="2027-01-01T11:00:00+08:00")
+    state["progressHint"]=item
+    emit(**state)
+    assert page.is_visible("#externalProgress") and "Codex" in page.inner_text("#externalProgress")
+    shot("external-hint")
+    page.click(".progress-review")
+    assert last()["cmd"]=="import"
+    preview=dict(type="progressPreview",job="",path=path,text="开发进度  已接入支付接口",**item)
+    emit(**preview)
+    assert "已接入支付接口" in page.inner_text("#modalBody")
+    shot("external-preview")
+    page.click("#modalFoot .secondary")
+    assert page.input_value("#entry")=="改造移动端首页" and not page.is_visible("#externalProgress.attached")
+    page.click("#import")
+    emit(**preview)
+    page.click("#modalFoot .primary")
+    assert page.is_visible("#externalProgress.attached")
+    page.click("#externalProgress .icon")
+    assert not page.is_visible("#externalProgress")
+    assert last()["cmd"]=="dismissProgress"
+    state["progressHint"]=None
+    page.click("#import")
+    emit(**preview)
+    page.click("#modalFoot .primary")
+    assert page.input_value("#entry")=="改造移动端首页"
+    shot("external-attached")
     stream=io.BytesIO()
     Image.new("RGB",(125,90),"#9fbcb8").save(stream,"PNG")
     data=stream.getvalue()
@@ -62,6 +98,8 @@ def exercise(browser, locale, width, height):
     shot("visual-draft")
     page.click("#send")
     assert last()["images"]==[src] and last()["collaborate"] and last()["visual"] and last()["visualTarget"]=="mobile"
+    assert last()["externalProgress"]=="abc" and last()["text"]=="改造移动端首页"
+    assert "已接入支付接口" not in str(last())
     emit(type="submitted",path=path,taskSubmitted=True,job="1",text="改造移动端首页")
     user=dict(id=1,job="1",role="user",author="You",kind="",text="改造移动端首页",at="2026-12-01T14:00:00")
     plan=dict(user,id=2,role="gemini",author="Gemini",kind="Plan and acceptance criteria",
@@ -70,6 +108,7 @@ def exercise(browser, locale, width, height):
     state.update(job="1",events=[user,plan,report],active=True,phase="report",tag="t1",step=1,canSteer=False)
     emit(**state)
     assert not page.is_visible("#visualDraft") and page.is_visible(".gemini-plan")
+    assert not page.is_visible("#externalProgress")
     assert page.locator("#actionBar button").count()==0
     assert not page.is_visible("#modal")
     shot("plan")
@@ -101,7 +140,11 @@ def exercise(browser, locale, width, height):
     answer=dict(chat,id=5,role="gemini",author="Gemini",kind="Summary",text="OK",imageCount=1)
     state.update(active=False,phase="done",job="1",events=[user,plan,report,chat,answer])
     emit(**state)
+    page.click("#import")
+    emit(**dict(preview,job="1",id="other"))
+    page.click("#modalFoot .primary")
     page.click("#chatMode")
+    assert not page.is_visible("#externalProgress")
     req=page.evaluate("messages.findLast(m=>m.cmd==='taskImages')")
     emit(type="taskImages",job=chat["job"],path=path,request=req["request"],
          images=[dict(name="Gemini-5-1.png",event=5,src=src)])
@@ -110,6 +153,7 @@ def exercise(browser, locale, width, height):
     assert last()["cmd"]=="useAsset" and "src" not in last()
     emit(type="assetAdded",path=path,job="chat-img",name="assets/gemini/Gemini-5-1.png")
     assert "assets/gemini/Gemini-5-1.png" in page.input_value("#entry")
+    assert page.is_visible("#externalProgress.attached")
     assert not errors,errors
     page.close()
     print("PASS",locale,width,height,flush=True)

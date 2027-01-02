@@ -4,6 +4,7 @@
 /console.pyw               text eol=lf
 /components/bridge.py      text eol=lf
 /gcx/*.py                  text eol=lf
+/gcx/*.cjs                 text eol=lf
 /desktop/*.cs              text eol=lf
 /desktop/webview2/*.txt    text eol=lf
 /desktop/webview2/*.dll    binary

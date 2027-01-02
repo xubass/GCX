@@ -192,11 +192,26 @@ def shared(s):
     return result
 
 
+def revoke_auto_progress(s):
+    if s.pop("auto_progress", False):
+        for key in ("external_progress", "progress_id", "pending_progress_lines"):
+            s.pop(key, None)
+
+
 def release(s):
     """Drop per-task copies once there is no live turn to verify or resume."""
     for field in TASK_CONTEXT:
         s.pop(field, None)
     if s["phase"] in ("done", "cancelled", "idle"):
+        s.pop("auto_progress", None)
+        token = s.pop("progress_id",None)
+        lines = s.pop("pending_progress_lines", [])
+        if s["phase"]=="done":
+            if token:
+                s["progress_used"] = [*s.get("progress_used",[]), token][-16:]
+            if lines:
+                s["progress_lines"] = list(dict.fromkeys([*s.get("progress_lines", []), *lines]))[-256:]
+        s.pop("external_progress", None)
         s.pop("asked", None)
 
 
@@ -515,9 +530,10 @@ def configure(s, action):
     if action in ("off", "clear"):
         # Do not let a waiting review republish a revoked snapshot.
         s["remember"] = False
+        revoke_auto_progress(s)
         release(s)
     if action=="clear":
-        for field in (*WORK_HISTORY, "auto_notes", "notes", "suggestions"):
+        for field in (*WORK_HISTORY, "auto_notes", "notes", "suggestions", "progress_used", "progress_lines"):
             s.pop(field, None)
         s["context_version"] = CONTEXT_VERSION  # Do not regenerate from a legacy receipt.
         s["notebook_version"] = s.get("notebook_version", 0) + 1

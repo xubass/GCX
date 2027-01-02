@@ -133,6 +133,12 @@ def exercise(browser, locale, width, height):
     deliver(savedChat=True)
     assert page.locator("#entry").input_value()=="A task while connecting"
     page.fill("#entry","")
+    # A retired project preference must preserve the selected executor/effort.
+    legacy=dict(model="coder-pro",effort="medium",strategy="fast")
+    deliver(preferredExecution=legacy)
+    assert page.inner_text("#strategyLabel")==("标准" if locale=="zh-CN" else "Standard")
+    assert "coder-pro" in page.inner_text("#codexLabel")
+    deliver(savedChat=True)
     assert page.locator("#link,#newHeader,[data-do=quickConnect]").count()==0
     assert page.locator("#serviceLink").is_visible()
     assert page.locator("#rights").get_attribute("data-access")=="ask"
@@ -158,10 +164,12 @@ def exercise(browser, locale, width, height):
     page.click("main",position={"x":8,"y":12},timeout=3000)
     assert page.locator("#codexModels").is_hidden()
     page.click("#strategyChoice")
+    assert page.locator("[data-strategy]").count()==2
+    assert page.locator("[data-strategy=fast]").count()==0
     assert page.locator("[data-strategy=standard]").get_attribute("aria-checked")=="true"
     if "--screenshots" in sys.argv:
         page.screenshot(path=str(ROOT/".build"/f"strategy-{locale}-{width}.png"))
-    page.click("[data-strategy=fast]")
+    page.click("[data-strategy=deep]")
     assert "coder-pro" in page.inner_text("#codexLabel")
     page.click("#modelChoice")
     assert page.locator("#taskModels").is_visible() and not page.locator("#modal").is_visible()
@@ -320,7 +328,7 @@ def exercise(browser, locale, width, height):
         }""")
     page.click("#send")
     assert last()["cmd"]=="submit" and last()["permission"]=="task" and last()["model"]=="Helium"
-    assert last()["execution"]==dict(model="coder-pro",effort="medium",strategy="fast")
+    assert last()["execution"]==dict(model="coder-pro",effort="medium",strategy="deep")
     page.evaluate("()=>deliver({type:'submitted',job:'a',text:'Keep my draft'})")
     deliver(job="a",phase="question",permission="task",active=True,
             events=[dict(id=1,job="a",role="user",author="You",kind="",text="Keep my draft",at="2026-12-01T12:00:00")])
@@ -334,6 +342,34 @@ def exercise(browser, locale, width, height):
     page.click("#send")
     assert last()["cmd"]=="reply" and "permission" not in last()
     page.evaluate("()=>deliver({type:'submitted',job:'a',text:'Clarification'})")
+    proposal=dict(job="a",phase="question",active=True,permission="ask",proposal=True,
+                  taskSince=page.evaluate("new Date(Date.now()-135000).toISOString()"),
+                  execution=dict(strategy="deep",effort="high",model="coder-pro"),step=1,
+                  events=[dict(id=1,job="a",role="user",author="You",kind="",text="做一个任务面板",at="2026-12-01T12:00:00"),
+                          dict(id=2,job="a",role="gemini",author="Gemini",kind="Question",
+                               text="**A　按项目分组**，方便比较多个项目的进度。\n\n**B　按时间排序**，方便回顾最新变化。\n\n我推荐 A。你想采用哪种？也可以组合或修改。",at="2026-12-01T12:01:00")])
+    deliver(**proposal,tag="choose1")
+    assert page.locator("#actionBar button.primary").is_enabled()
+    assert page.locator("#send").is_disabled()
+    page.fill("#entry","为什么选 A？")
+    assert ("继续讨论" if locale=="zh-CN" else "Continue discussion") in page.get_attribute("#send","title")
+    page.press("#entry","Control+Enter")
+    assert last()["cmd"]=="reply" and last()["tag"]=="choose1" and "confirmPlan" not in last()
+    page.evaluate("()=>deliver({type:'submitted',job:'a',text:'为什么选 A？'})")
+    deliver(**proposal,tag="choose2")
+    page.fill("#entry","采用 A，加上 B 的排序。不要弹窗。")
+    assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    if "--screenshots" in sys.argv:
+        page.locator("#toast").wait_for(state="hidden")
+        page.screenshot(path=str(ROOT/".build"/f"proposal-{locale}-{width}.png"))
+    page.click("#actionBar button.primary")
+    assert last()["cmd"]=="reply" and last()["tag"]=="choose2" and last()["confirmPlan"]
+    assert last()["text"]=="采用 A，加上 B 的排序。不要弹窗。" and "permission" not in last()
+    page.evaluate("()=>deliver({type:'submitted',job:'a',text:'采用 A，加上 B 的排序。不要弹窗。'})")
+    deliver(**proposal,tag="choose3")
+    page.click("#actionBar button.primary")
+    assert last()["cmd"]=="reply" and last()["tag"]=="choose3" and last()["confirmPlan"] and last()["text"]
+    page.evaluate("()=>deliver({type:'submitted',job:'a',text:messages.at(-1).text})")
     deliver(job="a",phase="done",permission="task")
     assert page.locator("#rights").get_attribute("data-access")=="ask"
     page.click("[data-do=settings]")
@@ -507,7 +543,7 @@ def exercise(browser, locale, width, height):
     assert page.locator("#entry").input_value()=="Next task" and page.locator("#send").is_enabled()
     page.click("#queueTask")
     assert last()["cmd"]=="queue" and last()["permission"]=="read" and last()["text"]=="Next task"
-    assert last()["execution"]==dict(model="coder-pro",effort="medium",strategy="fast")
+    assert last()["execution"]==dict(model="coder-pro",effort="medium",strategy="deep")
     assert last()["model"]=="Helium"
     page.evaluate("()=>deliver({type:'submitted',job:'b',text:'Next task'})")
     pending=[dict(id="one",text="Next task",permission="read")]

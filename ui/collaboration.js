@@ -6,8 +6,59 @@ const collaboration=(()=>{
   const targets={auto:"Auto detect",desktop:"Desktop only",mobile:"Mobile only",both:"Desktop and mobile",
     images:"Finished images only"};
   const draft=()=>drafts.get(s.path)||{visual:false,images:[]};
-  const clear=path=>drafts.delete(path);
-  const hasDraft=path=>path?drafts.has(path):drafts.size>0;
+  const progress=new Map();
+  const clear=path=>{drafts.delete(path);progress.delete(path)};
+  const hasDraft=path=>path?drafts.has(path)||progress.has(path):drafts.size+progress.size>0;
+  function reviewProgress(item=progress.get(s.path)){
+    if(chatMode||s.active||saving||modal.open)return;
+    if(!item)return post("import");
+    const path=s.path,job=s.job,attached=progress.has(path);
+    const meta=[item.source==="/cx"?t("External progress"):item.source,item.at&&new Date(item.at).toLocaleString()].filter(Boolean);
+    const body=[info(meta.join("  ·  "),"small"),detail(item.text),
+      info(t("Only this task will use the background. Check for private information before sharing it with Gemini and Codex."),"small")];
+    if(attached)show(t("Project background"),body,[btn(t("Close"),"primary",()=>closeModal())]);
+    else confirmBox(t("Import external development progress"),body,t("Add to this task"),()=>{
+      if(s.path!==path||s.job!==job||chatMode||s.active||saving)return;
+      progress.set(path,item);
+      updateComposer();
+      entry.focus();
+    });
+    if(!attached && item.automatic){
+      $("modalBody").append(info(t("Recognized facts will be used automatically. Skip this update to exclude it."),"small"));
+      $("modalFoot").prepend(btn(t("Skip this update"),"secondary",()=>{
+        if(s.path===path&&s.job===job)post("dismissProgress",{id:item.id});
+        closeModal();
+      }));
+    }
+    modal.dataset.progress="1";
+  }
+  function updateProgress(){
+    const row=$("externalProgress"),attached=progress.get(s.path);
+    const idle=!chatMode&&!s.active;
+    const item=attached||s.progressHint;
+    row.hidden=chatMode||replyMode(s)||!item||(!idle&&!attached);
+    const key=JSON.stringify([s.path,language,row.hidden,!!attached,item?.id,item?.source,s.importing,saving]);
+    if(key===row.dataset.key)return;
+    row.dataset.key=key;
+    row.replaceChildren();
+    if(row.hidden)return;
+    row.classList.toggle("attached",!!attached);
+    const label=attached?t("Project background · {source}",{source:item.source==="/cx"?t("External progress"):item.source}):t("New progress from {source}",item);
+    const review=btn("","progress-review",()=>reviewProgress(),attached?"file-text":"history");
+    review.append(el("span","truncate",label));
+    if(!attached)review.append(el("strong","",t("Review and import")));
+    review.title=label;
+    const remove=smallIcon("x",t(attached?"Remove project background":"Dismiss"),()=>{
+      progress.delete(s.path);
+      if(s.progressHint?.id===item.id||item.automatic){
+        s.progressHint=null;
+        post("dismissProgress",{id:item.id});
+      }
+      updateComposer();
+    });
+    review.disabled=remove.disabled=!!s.importing||saving;
+    row.append(review,remove);
+  }
   function checkbox(name,checked){
     const box=el("input","collab-check");
     box.type="checkbox";
@@ -70,7 +121,7 @@ const collaboration=(()=>{
       if(s.path!==path)return;
       revision++;
       if(existing.length||visual.checked)drafts.set(path,{images:existing,visual:visual.checked,visualTarget:target.value});
-      else clear(path);
+      else drafts.delete(path);
       closeModal();
       updateComposer();
     });
@@ -136,10 +187,13 @@ const collaboration=(()=>{
   }
   function submission(){
     const {images,visual,visualTarget}=draft();
+    const item=progress.get(s.path);
     return {collaborate:true,...(images.length?{images}:{}),
+      ...(item?{externalProgress:item.id}:{}),
       ...(visual&&draftAccess!=="read"?{visual:true,visualTarget:visualTarget||"auto"}:{})};
   }
   function update(){
+    updateProgress();
     const hidden=chatMode||replyMode(s);
     $("attachments").hidden=hidden;
     $("attachments").disabled=saving;
@@ -157,11 +211,13 @@ const collaboration=(()=>{
       visual?(draftAccess==="read"?t("Local visual checks off in read-only mode"):t("Local visual checks")):"",
       visual&&draftAccess!=="read"?t(targets[visualTarget||"auto"]):""].filter(Boolean);
     edit.append(el("span","truncate",text.join(" · ")));
-    strip.append(edit,smallIcon("x",t("Remove visual options"),()=>{clear(s.path);update()}));
+    strip.append(edit,smallIcon("x",t("Remove visual options"),()=>{drafts.delete(s.path);update()}));
   }
   let revision=0;
   function receive(data){
-    if(data.type==="assetAdded"){
+    if(data.type==="progressPreview"){
+      if(s&&data.path===s.path&&data.job===s.job)reviewProgress(data);
+    }else if(data.type==="assetAdded"){
       if(data.path===s.path){
         if(!s.active&&chatMode&&selected===data.job){
           changeView(false,"");
@@ -182,5 +238,5 @@ const collaboration=(()=>{
       }
     });
   }
-  return {init,receive,update,submission,clear,hasDraft,plan,useAsset};
+  return {init,receive,update,submission,clear,hasDraft,plan,useAsset,reviewProgress};
 })();

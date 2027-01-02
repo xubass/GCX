@@ -36,17 +36,30 @@ class ExecutionTests(unittest.TestCase):
     def test_scope_and_prompt(self):
         self.assertEqual(list(model_catalog()),["default","smaller"])
         for invalid in (dict(model="unknown"),dict(model="--help"),dict(model="hidden"),
-                        dict(model="smaller",effort="max"),dict(effort="max --flag"),dict(strategy="write"),
+                        dict(model="smaller",effort="max"),dict(effort="max --flag"),dict(strategy="write"),dict(strategy="fast"),
                         dict(sandbox="unsafe"),[],dict(effort=None)):
             with self.assertRaises(ValueError):
                 options(invalid)
-        for strategy,effort in [("fast","low"),("standard","medium"),("deep","xhigh")]:
+        for strategy,effort in [("standard","medium"),("deep","xhigh")]:
             s=dict(mode="workspace-write",goal="Build a page",request="edit",execution=options(dict(strategy=strategy)))
             self.assertEqual(resolve(s),("",effort))
             self.assertIn("只做一次集中检查",task_prompt(s))
             self.assertNotIn("修复复测",task_prompt(s))
         self.assertEqual(resolve(dict(mode="read")),("","low"))
         self.assertEqual(resolve(dict(mode="workspace-write",execution=dict(strategy="fast",effort="max"))),("","max"))
+
+    def test_legacy_queue_preserves_fast_without_offering_it(self):
+        s=self.store.read()
+        enqueue(s,"active","console")
+        queue_followup(s,"queued",workflow={"planning":True})
+        item=s["queue"][0]
+        item["execution"]["strategy"]="fast"  # entry saved before the upgrade
+        s["phase"]="done"
+        start_next(s)
+        self.assertFalse(s["planning"])
+        self.assertIn("最关键的使用路径",request(s,"t"))
+        self.assertEqual(resolve(dict(s,mode="workspace-write")),("","low"))
+        self.assertNotIn("discussion",s)
 
     def test_gemini_suggestion_and_queue_do_not_override_manual_choice(self):
         with self.store.update() as s:
@@ -83,6 +96,28 @@ class ExecutionTests(unittest.TestCase):
             self.assertIn("继续其余独立检查",prompt)
             self.assertNotIn("优先使用一个现有命令",prompt)
         self.assertNotIn("集中检查",task_prompt(dict(s,mode="read",request="查找入口")))
+
+    def test_offline_browser_helper_is_scoped_to_web_checks_and_write_dispatch(self):
+        key="GCX_BROWSER_CHECK"
+        for strategy in ("standard","deep"):
+            s=self.store.read()
+            enqueue(s,"生成 index.html","console",execution=dict(strategy=strategy))
+            job=dict(s,mode="workspace-write",request="实现筛选")
+            self.assertIn("require(process.env."+key+")",task_prompt(job))
+            self.assertNotIn(key,task_prompt(dict(job,mode="read")))
+            self.assertNotIn(key,task_prompt(dict(job,goal="改后端日志",request="修改日志")))
+        with patch.object(adapters,"CX",Path(__file__)), patch.object(adapters,"DELEGATE",Path(__file__)), \
+                patch.object(adapters.subprocess,"run") as run:
+            client=adapters.Codex(self.work)
+            for mode in ("workspace-write","read"):
+                run.return_value=Mock(returncode=0,stdout=json.dumps(dict(exit_code=0,mode=mode,codex_response="ok")))
+                client.dispatch(mode,"offline","check")
+                child=run.call_args.kwargs["env"]
+                if mode=="workspace-write":
+                    self.assertTrue(Path(child[key]).is_file())
+                    self.assertEqual(Path(child[key]).name,"browser-check.cjs")
+                else:
+                    self.assertEqual(child.get(key),os.environ.get(key))
 
     @unittest.skipUnless(adapters.DELEGATE.is_file(),"local oil-delegate skill required")
     def test_real_runner_command_without_launching_it(self):

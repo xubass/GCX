@@ -1,4 +1,12 @@
 #attachments{margin-top:-4px;color:var(--muted)}
+#externalProgress,.progress-review{display:flex;align-items:center;gap:8px;min-width:0}
+#externalProgress{align-self:stretch;background:var(--inset);padding:2px 4px;border-radius:11px;color:var(--secondary-fg)}
+#externalProgress.attached{align-self:flex-start;max-width:100%;background:var(--file-bg);color:var(--link);border-radius:16px}
+.progress-review{padding:5px 8px;font-size:13px;color:inherit;flex:1;text-align:left}
+.progress-review svg{flex:none;width:16px;height:16px}
+.progress-review strong{margin-left:auto;color:var(--link);font-weight:550;white-space:nowrap}
+#externalProgress .icon{width:26px;height:26px;flex:none}
+#externalProgress .icon svg{width:14px;height:14px}
 #visualDraft,.draft-images,.use-asset,.collab-heading,.visual-item label,.gemini-plan summary{display:flex;gap:9px;align-items:center}
 #visualDraft{justify-content:space-between}
 .draft-images,.use-asset{background:var(--file-bg);color:var(--link);font-size:12.5px;padding:6px 10px;min-height:31px;min-width:0}

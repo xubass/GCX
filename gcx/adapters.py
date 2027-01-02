@@ -29,8 +29,8 @@ if PYTHON.name.lower() == "pythonw.exe":
     PYTHON = PYTHON.with_name("python.exe")
 
 
-def run_json(args, stdin="", timeout=30):
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+def run_json(args, stdin="", timeout=30, *, extra_env=None):
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **(extra_env or {})}
     result = subprocess.run(args, input=stdin, cwd=ROOT, env=env, capture_output=True,
                             encoding="utf-8", errors="replace", timeout=timeout,
                             creationflags=NO_WINDOW)
@@ -1622,26 +1622,19 @@ class Codex:
             raise RuntimeError("未找到 ~/.agents/skills 下的 cx 或 oil-delegate。")
         wrapped = model or effort or (ROOT/"release.json").is_file()
         route = [DISPATCH,action,model,effort] if action=="dispatch" and wrapped else [CX,action]
+        # Only pass the helper's location. The sandboxed command runs it in
+        # the project's working directory, with no change to CLI permissions.
+        extra = None
+        if action=="dispatch" and args[:2]==("--mode","workspace-write"):
+            extra = {"GCX_BROWSER_CHECK": str(ROOT/"gcx/browser-check.cjs")}
         return run_json([PYTHON, *route, "--workspace", self.workspace, *args],
-                        prompt, timeout=None if action == "dispatch" else 30)
+                        prompt, timeout=None if action == "dispatch" else 30, extra_env=extra)
 
     def pull(self):
-        return self.call("pull")
-
-    def handoff(self):
-        """Return a local draft only. Never include file lists, Git output or a session ID."""
-        data = self.pull()
+        data = self.call("pull")
         if Path(data["workspace"]).resolve() != Path(self.workspace):
             raise RuntimeError("/cx 返回的项目与所选目录不一致。")
-        parts = []
-        for key, label, limit in (("goal","上次目标",320),("commander_note","项目批注",320),
-                                  ("latest_summary","上次进展",1000)):
-            value = (data.get(key) or "").strip()
-            if value:
-                parts.append(f"{label}  {value[:limit]}" + ("…" if len(value)>limit else ""))
-        if not parts:
-            raise RuntimeError("当前目录暂时没有 /cx 项目摘要。")
-        return "\n".join(parts)
+        return data
 
     def dispatch(self, mode, prompt, label, *, session=None, model="", effort=""):
         if mode not in {"read", "workspace-write"}:

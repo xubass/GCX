@@ -40,7 +40,7 @@ from gcx.adapters import CX, DELEGATE, ROOT, DATA, DEFAULT_MODEL, TASK_MODELS, C
 from gcx.instance import launch
 from gcx.execution import EFFORTS, STRATEGIES
 from gcx.outputs import public_result, task_files
-from gcx.router import submit_report
+from gcx.router import check_instruction_size, submit_report
 
 SKILL_DIR = Path.home()/".gemini/config/skills/gcx"
 
@@ -88,6 +88,8 @@ def main():
             sub.add_argument("--codex-model", default="auto",help="本机可选的 Codex 模型名称")
             sub.add_argument("--effort",choices=("auto",*EFFORTS),default="auto")
             sub.add_argument("--strategy",choices=STRATEGIES,default="standard")
+        else:
+            sub.add_argument("--confirm-plan",metavar="TAG",help="按本次答复确定方案，TAG 取自 status 的 proposal_tag。不会授权写入")
         sub.add_argument("--no-open", action="store_true", help="仅入队，不启动控制台")
     args = parser.parse_args()
     if args.op=="storage" and (args.move or args.restore_default):
@@ -141,9 +143,13 @@ def execute(args):
         with store.update() as s:
             if args.op == "submit":
                 enqueue(s, text, args.source, model=args.model,
-                        execution=dict(model=args.codex_model,effort=args.effort,strategy=args.strategy))
+                        execution=dict(model=args.codex_model,effort=args.effort,strategy=args.strategy),
+                        workflow={"planning":True})
             else:
-                control(s, "reply", text)
+                if args.confirm_plan is not None and args.confirm_plan != s.get("tag"):
+                    raise ValueError("提案已变化，请查看最新方案。")
+                control(s, "reply", text, confirm_plan=args.confirm_plan is not None)
+                check_instruction_size(s)
         if not args.no_open:
             return {**store.status(), "console":launch(store)}
     elif args.op != "status":

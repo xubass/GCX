@@ -52,6 +52,8 @@ class Scheduler:
 
     @staticmethod
     def needs_slot(project, state):
+        if state["phase"]=="queued" and getattr(project,"sync_read",None):
+            return False
         if state["phase"] in {"running", "sending"}:
             return True
         return project.linked and (state["phase"]=="waiting" or (
@@ -263,6 +265,7 @@ class Scheduler:
         # No round-robin navigation of inactive chats. Keep the selected
         # conversation available for direct commands when there is no other work.
         if (current.linked and not current.chat_mode and not current.pending and now>=current.next_tick
+                and not getattr(current,"sync_read",None)
                 and current not in self.waiting and states[current]["phase"] not in {"run","running"}
                 and not holding_instructions(states[current])):
             self._tick(current, states[current], passive=True)
@@ -295,9 +298,7 @@ class Scheduler:
         for p, state in states.items():
             if p.pending:
                 continue
-            if p.importing:
-                self._track(p, "import", self.codex.submit(p.router.codex.handoff))
-            elif p in self.admitted and state["phase"]=="run" and not state["paused"] and not p.await_status:
+            if p in self.admitted and state["phase"]=="run" and not state["paused"] and not p.await_status:
                 self._track(p, "codex", self.codex.submit(p.router.run_step, state, p.stop))
         self._schedule_desktop(current, states, time.monotonic())
 

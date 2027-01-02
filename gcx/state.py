@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from .adapters import DATA, DEFAULT_MODEL, FirstTurn, check_model
 from .execution import options
-from . import knowledge, memory_upgrade
+from . import knowledge, memory_upgrade, progress
 from .reports import STATUS, is_progress, prepare_report
 
 LABELS = {
@@ -72,8 +72,8 @@ def _idle_project(s):
     idle = empty()
     for field in ("chat","last","title","link","task_mode","display_path","opened_at",
                   "preferred_model","preferred_execution","gemini_model","queue","preferred_mode","chat_model",
-                  "autoplan","use_memory","notes","suggestions","notebook_version",
-                  "auto_notes","context_version","issue_counter",*knowledge.WORK_HISTORY):
+                  "autoplan","use_memory","sync_progress","notes","suggestions","notebook_version",
+                  "auto_notes","context_version","issue_counter","progress_used","progress_lines","progress_dismissed",*knowledge.WORK_HISTORY):
         if field in s:
             idle[field] = s[field]
     return idle
@@ -92,9 +92,11 @@ def clean(text):
     return text
 
 
-def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=None, workflow=None):
+def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=None, workflow=None,
+            from_queue=False):
     check_model(model)
-    execution = options(execution)
+    selected_mode = isinstance(execution, dict) and "strategy" in execution
+    execution = options(execution, saved=from_queue)
     text = clean(text)
     if access not in PERMISSIONS or (access == "task" and source != "console"):
         raise ValueError("无效的任务权限，请重新选择。")
@@ -106,17 +108,26 @@ def enqueue(s, text, source, *, access="ask", model=DEFAULT_MODEL, execution=Non
                 "codex_started", "codex_model", "suggested_effort","requested_codex", "queue_paused", "review_id",
                 "reply_guard", "reply_limit", "reply_verify_until", "report_after", "review_only",
                 "instructions", "pending_instructions", "instruction_after", "plan", "plan_missing", "planning", "remember",
+                "discussion", "proposal", "reply_fix", "external_progress", "progress_id", "pending_progress_lines", "auto_progress",
                 *knowledge.TASK_CONTEXT,
                 "visual", "visual_target", "outgoing", "review_images", "image_status", "visual_note"):
         s.pop(key, None)
     s.update(job=secrets.token_hex(5), source=source, phase="queued", goal=text, step=0, session="",
              paused=False, summary="", payload=text, permission=access, gemini_model=model, execution=execution)
     workflow = workflow or {}
-    s["planning"] = workflow.get("planning", s.get("autoplan", False)) and execution["strategy"] != "fast"
+    strategy = execution["strategy"]
+    s["planning"] = strategy!="fast" and (selected_mode or workflow.get("planning", s.get("autoplan", False)))
+    if s["planning"]:
+        s["discussion"] = {"stage":"open"}
     # The project owns this policy. Honor a previously queued explicit opt-out.
     s["remember"] = s.get("use_memory", True) and workflow.get("memory", True)
     if s["remember"]:
         knowledge.prepare(s, text)
+    if source=="console" and workflow.get("external_progress"):
+        progress.attach(s, workflow["external_progress"])
+    elif source=="console" and s["remember"] and s.get("sync_progress"):
+        # Never substitute a different update for a manually reviewed attachment.
+        s["auto_progress"] = True
     if source == "console" and workflow.get("references"):
         s["outgoing"] = workflow["references"]
     if source == "console" and workflow.get("visual") and access != "read":
@@ -164,7 +175,7 @@ def start_next(s, *, confirmed=None):
         raise ValueError("This task changed. Check its current state before continuing.")
     s["queue"] = s["queue"][1:]
     enqueue(s,item["text"],"console",access=item["permission"],model=item.get("model",DEFAULT_MODEL),
-            execution=item.get("execution"), workflow=item.get("workflow"))
+            execution=item.get("execution"), workflow=item.get("workflow"), from_queue=True)
     if s["queue"]:
         s["queue_after"] = s["job"]
     else:
@@ -176,9 +187,18 @@ def can_steer(s):
             and not s.get("report_after") and not s.get("rechecking"))
 
 
+def reset_plan(s):
+    """A changed brief invalidates both the old plan and any per-step grant."""
+    for key in ("approval", "plan", "plan_missing", "proposal", "reply_fix"):
+        s.pop(key, None)
+    if "discussion" in s:
+        s["discussion"] = {"stage":"open", "feedback":s["discussion"].get("feedback", [])}
+
+
 def replan(s):
     """Discard an unstarted action. Keep the task, step budget and any checked report."""
-    for key in ("request", "approval", "mode", "suggested_effort", "plan", "plan_missing"):
+    reset_plan(s)
+    for key in ("request", "mode", "suggested_effort"):
         s.pop(key, None)
     # This is a continuation of a verified conversation. Unlike an initial
     # queued task it cannot be rebound to a different chat on reconnect.
@@ -225,7 +245,30 @@ def pending_instruction_ids(s, rows):
     return ids[::-1]
 
 
-def control(s, cmd, text="", expected=None):
+def needs_decision(s):
+    """Only an explicit response to a live proposal can clear this gate."""
+    discussion = s.get("discussion")
+    return (discussion is not None and discussion["stage"] != "confirmed"
+            and (s["execution"]["strategy"] == "deep" or discussion["stage"] == "discuss"))
+
+
+def _record_answer(s, answer, confirm):
+    discussion = s["discussion"]
+    proposal = s.pop("proposal", False)
+    stage = discussion["stage"]
+    if proposal:
+        stage = "confirmed" if confirm else "discuss"
+    kind = ("定案" if confirm else "讨论") if proposal else "补充"
+    # Record the position relative to in-flight user instructions. The latest
+    # requirement must remain the latest even if it arrived via another UI.
+    feedback = [*discussion.get("feedback", []), dict(after=len(s.get("instructions",[])),kind=kind,text=answer)]
+    # A new choice must produce a fresh plan, even if an investigation
+    # response provided a tentative plan before the question.
+    reset_plan(s)
+    s["discussion"] = dict(stage=stage, feedback=feedback, question=s.get("request",""))
+
+
+def control(s, cmd, text="", expected=None, *, confirm_plan=False):
     if expected is not None and s["job"] != expected:
         raise ValueError("当前任务已变化，请重新确认。")
     phase = s["phase"]
@@ -259,6 +302,9 @@ def control(s, cmd, text="", expected=None):
         s.update(phase="run", approval=s["tag"])
         log(s, "控制台", "已批准本轮工作区写入。")
     elif cmd == "reply" and phase in {"question", "held"}:
+        if type(confirm_plan) is not bool or (confirm_plan and (
+                phase!="question" or not s.get("proposal") or s["paused"] or "discussion" not in s)):
+            raise ValueError("The request changed. Review the latest task before continuing.")
         answer = clean(text)
         if phase == "held":
             if is_progress(answer):
@@ -268,6 +314,8 @@ def control(s, cmd, text="", expected=None):
                 raise ValueError(reason)
             s.pop("hold_reason", None)
             knowledge.stage(s,answer)
+        elif "discussion" in s:
+            _record_answer(s, answer, confirm_plan)
         s.update(phase="report", payload=answer,
                  payload_source="manual" if phase == "held" else "user")
         log(s, "人工摘要" if phase == "held" else "用户补充", answer)
@@ -776,6 +824,7 @@ class Store:
         s = self.read()
         opened = is_open(self)
         return dict(workspace=self.path, state="已暂停" if s["paused"] else LABELS[s["phase"]],
+                    proposal_tag=s.get("tag") if s["phase"]=="question" and s.get("proposal") else None,
                     console_open=opened, link=s.get("link","未连接") if opened else "控制台未打开",
                     bound=bool(s["chat"]), permission=permission(s), model=s.get("gemini_model",DEFAULT_MODEL),
                     execution=s.get("execution"),requested_codex=s.get("requested_codex"),codex_model=s.get("codex_model"),

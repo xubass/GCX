@@ -13,7 +13,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from gcx import adapters, reports
+from gcx import adapters, progress, reports
 from gcx.instance import ProjectLock, is_open
 from gcx.router import (ANSWER_TIMEOUT, WAIT_TIMEOUT, Router, MAX_STEPS, can_recheck,
                         can_submit_report, interpret, pending_report_draft, recheck, submit_report)
@@ -1531,16 +1531,16 @@ class LoopTests(unittest.TestCase):
             cx=adapters.Codex(self.work)
             self.assertEqual(cx.dispatch("read","多行\n中文","A")["codex_response"],"多行\n中文")
             self.assertTrue(cx.dispatch("workspace-write","后续","B")["resumed_existing_session"])
-            self.assertEqual(cx.handoff(),"上次进展  后续")
+            self.assertEqual(cx.pull()["latest_summary"],"后续")
 
     def test_handoff_is_scoped_and_limited(self):
         cx = adapters.Codex(self.work)
-        cx.pull=Mock(return_value={"workspace":str(self.work),"goal":"review","commander_note":"abc",
+        cx.call=Mock(return_value={"workspace":str(self.work),"goal":"review","commander_note":"abc",
                                    "latest_summary":"ok","git_snapshot":"private","codex_session_id":"private"})
-        self.assertNotIn("private",cx.handoff())
-        cx.pull.return_value["workspace"]=str(self.d)
+        self.assertNotIn("private",str(progress.preview(cx.pull(),{})))
+        cx.call.return_value["workspace"]=str(self.d)
         with self.assertRaises(RuntimeError):
-            cx.handoff()
+            cx.pull()
 
     def test_blank_handshake_and_mismatch(self):
         desktop = adapters.Desktop.__new__(adapters.Desktop)

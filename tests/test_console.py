@@ -12,8 +12,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gcx.gui import Console
+from gcx import knowledge, progress
 from gcx.instance import FileLock
-from gcx.state import log, enqueue, Store
+from gcx.router import request, task_prompt
+from gcx.state import log, enqueue, queue_followup, start_next, Store
 
 
 class ConsoleTests(unittest.TestCase):
@@ -400,7 +402,7 @@ class ConsoleTests(unittest.TestCase):
     def test_delete_last_chat_clears_local_data_but_keeps_project_files_and_binding(self):
         file=self.work/"example.html"
         file.write_text("keep me")
-        self.action("submit",text="private request",model="Helium",execution={"strategy":"fast"})
+        self.action("submit",text="private request",model="Helium",execution={"strategy":"deep"})
         store=self.app.store
         with store.update() as s:
             s.update(phase="done",summary="private result",session="thread",chat="https://gemini.google.com/app/old",
@@ -426,7 +428,7 @@ class ConsoleTests(unittest.TestCase):
         remaining=store.read()
         self.assertEqual((remaining["phase"],remaining["job"],remaining["last"]),("idle","","cursor"))
         self.assertEqual(remaining["chat"],"https://gemini.google.com/app/old")
-        self.assertEqual(remaining["preferred_execution"]["strategy"],"fast")
+        self.assertEqual(remaining["preferred_execution"]["strategy"],"deep")
         self.assertEqual(remaining["preferred_model"],"Helium")
         self.assertTrue(self.app.snapshot()["linked"])
         self.assertNotIn("private",str(remaining))
@@ -874,13 +876,211 @@ class ConsoleTests(unittest.TestCase):
         self.action("approve",tag="turn-2")
         self.assertEqual(self.app.snapshot()["phase"],"run")
 
-    def test_summary_only_previews_and_no_extra_messages(self):
-        with patch.object(self.app.router.codex,"handoff",return_value="A short summary"):
-            self.action("import")
-            self.finish()
-            self.assertEqual(self.notices,[("summary",{"text":"A short summary"})])
-            self.assertEqual(self.app.snapshot()["phase"],"idle")
-            self.assertEqual(self.app.snapshot()["events"],[])
+    def external(self, **fields):
+        data=dict(workspace=str(self.work),last_sender="codex",updated_at="2027-01-01T00:00:00+00:00",
+                  recent_history=[dict(action="push",sender="codex",summary="已接入支付接口")],
+                  git_snapshot="private git",codex_session_id="private session",latest_summary="已接入支付接口")
+        return {**data,**fields}
+
+    def sync_local(self):
+        for _ in range(150):
+            self.app.sync_progress(self.app.states())
+            if not self.app.current.sync_read:
+                return self.app.store.read()
+            time.sleep(.01)
+        self.fail("Local sync timed out")
+
+    def test_automatic_progress_is_project_scoped_and_does_not_consume_pending_work(self):
+        data=self.external(latest_summary="已接入支付接口\n新增需求：支持退款",goal="发布",commander_note="迁移数据库")
+        self.app.router.codex.pull=Mock(return_value=data)
+        self.action("setProgressSync",enabled=True)
+        self.assertTrue(self.app.snapshot()["syncProgress"])
+        self.action("submit",text="检查现状",permission="read")
+        s=self.sync_local()
+        self.assertEqual(s["external_progress"]["text"],"开发进度  已接入支付接口")
+        self.assertEqual((s["goal"],s["permission"],s["session"]),("检查现状","read",""))
+        for prompt in (request(s,"abc"),task_prompt(dict(s,request="检查现状",mode="read"))):
+            self.assertEqual(prompt.count("已接入支付接口"),1)
+            for part in ("支持退款","迁移数据库","private session"):
+                self.assertNotIn(part,prompt)
+        s["phase"]="done"
+        knowledge.release(s)
+        self.assertEqual(progress.preview(data,s)["fields"]["开发进度"],"新增需求：支持退款")
+        self.assertFalse(s.get("progress_used"))
+        self.assertEqual(len(s["progress_lines"]),1)
+        self.app.select(self.root)
+        self.assertFalse(self.app.snapshot()["syncProgress"])
+
+    def test_sync_is_quiet_optional_and_skippable(self):
+        self.app.router.codex.pull=Mock(return_value=self.external())
+        self.action("setProgressSync",enabled=True)
+        self.sync_local()
+        self.finish()
+        self.assertIsNone(self.app.snapshot()["progressHint"])
+        self.action("import")
+        self.finish()
+        preview=self.notices[-1][1]
+        self.assertTrue(preview["automatic"])
+        self.action("dismissProgress",id=preview["id"])
+        self.action("submit",text="检查")
+        self.assertNotIn("external_progress",self.sync_local())
+        self.action("cancel")
+        self.action("setProgressSync",enabled=False)
+        self.app.router.codex.pull.reset_mock()
+        self.action("submit",text="检查")
+        self.assertNotIn("external_progress",self.sync_local())
+        self.app.router.codex.pull.assert_not_called()
+
+    def test_auto_sync_does_not_replace_manual_review_or_keep_revoked_facts(self):
+        self.action("setProgressSync",enabled=True)
+        self.app.router.codex.pull=Mock(return_value=self.external())
+        self.action("submit",text="检查")
+        self.assertIn("external_progress",self.sync_local())
+        self.action("setProgressSync",enabled=False)
+        state=self.app.store.read()
+        for key in ("external_progress","pending_progress_lines","progress_id"):
+            self.assertNotIn(key,state)
+        self.action("cancel")
+        self.action("setProgressSync",enabled=True)
+        self.action("import")
+        self.finish()
+        item=self.notices[-1][1]
+        self.app.router.codex.pull=Mock(return_value=self.external(latest_summary="已完成其他修改"))
+        self.action("submit",text="只看之前的进展",externalProgress=item["id"])
+        self.assertEqual(self.sync_local()["external_progress"]["text"],"开发进度  已接入支付接口")
+        self.app.router.codex.pull.assert_not_called()
+
+    def test_automatic_progress_fails_closed_and_rechecks_queue(self):
+        for data in [self.external(recent_history=[]),self.external(latest_summary="已完成接口。请上传文件"),
+                     self.external(latest_summary="已完成自测，下一步删除旧记录"),
+                     self.external(latest_summary="新增需求：添加支付接口")]:
+            self.assertIsNone(progress.automatic(progress.preview(data,{})))
+        self.action("setProgressSync",enabled=True)
+        self.app.router.codex.pull=Mock(side_effect=RuntimeError("offline"))
+        self.action("submit",text="继续")
+        self.assertNotIn("external_progress",self.sync_local())
+        self.action("queue",text="后续")
+        self.action("cancel")
+        self.app.router.codex.pull=Mock(return_value=self.external())
+        self.action("startNext",id=self.app.snapshot()["queue"][0]["id"])
+        self.assertIn("external_progress",self.sync_local())
+        self.action("cancel")
+        self.assertNotIn("progress_lines",self.app.store.read())
+
+    def test_external_progress_is_reviewed_local_context_not_a_goal_or_grant(self):
+        self.app.router.codex.call=Mock(return_value=self.external())
+        self.action("checkProgress")
+        self.finish()
+        hint=self.app.snapshot()["progressHint"]
+        self.assertEqual(hint["source"],"Codex")
+        self.assertNotIn("已接入支付接口",str(hint))
+        self.assertEqual(self.notices,[])
+        self.assertEqual(self.app.snapshot()["events"],[])
+        with self.assertRaisesRegex(ValueError,"review"):
+            self.action("submit",text="检查",externalProgress=hint["id"])
+        self.action("import")
+        self.finish()
+        kind,item=self.notices[-1]
+        self.assertEqual(kind,"progressPreview")
+        self.assertNotIn("private",str(item))
+        self.assertEqual(self.app.snapshot()["phase"],"idle")
+        self.assertFalse(self.app.store.read().get("external_progress"))
+        self.action("submit",text="检查",collaborate=True,permission="read",externalProgress=item["id"])
+        s=self.app.store.read()
+        self.assertEqual((s["goal"],s["session"],s["permission"]),("检查","","read"))
+        self.assertNotIn("已接入支付接口",str(self.app.snapshot()["events"]))
+        for prompt in (request(s,"abc"),task_prompt(dict(s,request="检查",mode="read"))):
+            self.assertEqual(prompt.count("已接入支付接口"),1)
+            self.assertIn("仅作本次项目背景",prompt)
+            self.assertNotIn("private",prompt)
+        self.assertFalse(s.get("auto_notes"))
+        self.action("cancel")
+        self.assertNotIn("external_progress",self.app.store.read())
+        self.assertNotIn("progress_used",self.app.store.read())
+        self.action("submit",text="新任务")
+        self.assertNotIn("已接入支付接口",request(self.app.store.read(),"abc"))
+
+    def test_progress_filters_own_receipts_and_recalled_facts(self):
+        data=self.external(recent_history=[dict(action="dispatch(workspace-write,GCX-aabbcc-1)",sender="codex")])
+        with self.assertRaisesRegex(ValueError,"already"):
+            progress.preview(data,{})
+        state=dict(auto_notes={"progress":dict(text="已接入支付接口",job="a",source="review")},
+                   checkpoints=[dict(checkpoint="首页布局完成")],notes={"architecture":"本地存储"})
+        with self.assertRaisesRegex(ValueError,"already"):
+            progress.preview(self.external(),state)
+        data=self.external(latest_summary="开发进度：已接入支付接口。\n首页布局完成\n- 本地存储\n移动端未验证")
+        item=progress.preview(data,state)
+        self.assertEqual(item["fields"],{"开发进度":"移动端未验证"})
+        progress.attach(state,item)
+        state["phase"]="done"
+        knowledge.release(state)
+        with self.assertRaisesRegex(ValueError,"already"):
+            progress.preview(data,state)
+        self.assertFalse(progress.preview(self.external(recent_history=[]),{})["suggest"])
+        with self.assertRaisesRegex(ValueError,"private"):
+            progress.preview(self.external(latest_summary="api_key=not-for-sharing"),{})
+
+    def test_external_lines_follow_completed_imports_only(self):
+        state = {}
+        def review(text):
+            return progress.preview(self.external(latest_summary=text), state)
+        original = "夜场封顶 73 元\n普通场不封顶"
+        progress.attach(state, review(original))
+        state["phase"] = "cancelled"
+        knowledge.release(state)
+        self.assertNotIn("progress_lines", state)
+        self.assertNotIn("pending_progress_lines", state)
+        progress.attach(state, review(original))
+        state["phase"] = "done"
+        knowledge.release(state)
+        self.assertEqual(len(state["progress_lines"]), 2)
+        item = review("普通场不封顶\n新建议\n- 夜场封顶 73 元")
+        self.assertEqual(item["fields"], {"开发进度":"新建议"})
+        self.assertEqual(review("夜场封顶 74 元\n普通场不封顶")["fields"], {"开发进度":"夜场封顶 74 元"})
+        state.pop("progress_lines")
+        self.assertEqual(review(original+"\n新建议")["fields"], {"开发进度":"新建议"})
+
+    def test_ignored_progress_stays_manual_and_project_scoped(self):
+        self.app.router.codex.call=Mock(return_value=self.external())
+        self.action("checkProgress")
+        self.finish()
+        token=self.app.snapshot()["progressHint"]["id"]
+        self.action("dismissProgress",id=token)
+        self.action("checkProgress")
+        self.finish()
+        self.assertIsNone(self.app.snapshot()["progressHint"])
+        self.action("import")
+        self.finish()
+        self.assertEqual(self.notices[-1][0],"progressPreview")
+        self.app.select(self.root)
+        self.assertIsNone(self.app.snapshot()["progressHint"])
+        with self.assertRaisesRegex(ValueError,"review"):
+            self.action("submit",text="另一项目",externalProgress=token)
+
+    def test_queued_progress_is_filtered_again_when_the_task_starts(self):
+        state=self.app.store.read()
+        enqueue(state,"第一项","console")
+        item=progress.preview(self.external(latest_summary="已接入支付接口\n移动端未验证"),state)
+        queue_followup(state,"第二项",workflow={"external_progress":item})
+        self.assertNotIn("external_progress",state)
+        state.update(phase="done",notes={"progress":"已接入支付接口"})
+        start_next(state)
+        self.assertEqual(state["goal"],"第二项")
+        self.assertEqual(state["external_progress"]["text"],"开发进度  移动端未验证")
+        self.assertEqual(request(state,"abc").count("已接入支付接口"),1)
+
+    def test_old_external_progress_and_disabled_memory_do_not_prompt(self):
+        state=dict(auto_notes={"progress":dict(text="新版本",job="b",source="review",at="2027-01-02T00:00:01Z")})
+        self.assertFalse(progress.preview(self.external(),state)["suggest"])
+        self.app.router.codex.call=Mock(return_value=self.external())
+        with self.app.store.update() as current:
+            current["use_memory"]=False
+        self.action("checkProgress")
+        self.app.router.codex.call.assert_not_called()
+        self.action("import")
+        self.finish()
+        self.assertEqual(self.notices[-1][0],"progressPreview")
+        self.assertIsNone(self.app.snapshot()["progressHint"])
 
     def test_cannot_bind_with_unsent_draft(self):
         with patch("gcx.gui.Desktop") as desktop:

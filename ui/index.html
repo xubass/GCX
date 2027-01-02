@@ -89,6 +89,7 @@
         <div id="actionBar" role="status" hidden></div>
         <div id="upNext" hidden></div>
         <div id="composer">
+          <div id="externalProgress" hidden></div>
           <div id="visualDraft" hidden></div>
           <div class="input-row">
             <textarea spellcheck="false" aria-label="Task description" id="entry" rows="2" maxlength="2800" placeholder="Describe a task for Gemini and Codex…"></textarea>
@@ -96,7 +97,7 @@
             <button class="icon" data-do="expand" id="growEntry" title="Expand editor" aria-label="Expand editor"><i data-icon="maximize-2"></i></button>
           </div>
           <div class="tools">
-            <button class="icon" id="import" data-do="import" title="Add a /cx summary" aria-label="Add a /cx summary"><i data-icon="plus"></i></button>
+            <button class="icon" id="import" data-do="import" aria-haspopup="dialog" title="Import external development progress" aria-label="Import external development progress"><i data-icon="plus"></i></button>
             <button class="tool project-choice" id="projectChoice" popovertarget="composerProject" aria-haspopup="dialog" title="Current project" disabled><i data-icon="folder"></i><span id="name"></span><i data-icon="chevron-down"></i></button>
             <div id="composerProject" popover="auto" role="dialog" aria-labelledby="currentProjectTitle">
               <div id="currentProjectTitle">Current project</div>
@@ -111,7 +112,7 @@
             <button id="chatProvider" class="tool" popovertarget="chatModels" aria-label="Gemini chat model" aria-haspopup="dialog" hidden><i data-icon="sparkles"></i><span class="provider-name">Gemini</span><span id="chatModelLabel"></span><i data-icon="chevron-down"></i></button>
             <button class="tool" id="modelChoice" aria-label="Gemini task model" popovertarget="taskModels" aria-haspopup="dialog"><span id="modelLabel"></span><i data-icon="chevron-down"></i></button>
             <button class="tool" id="codexChoice" aria-label="Codex execution model" popovertarget="codexModels" aria-haspopup="dialog"><i data-icon="terminal"></i><span class="truncate" id="codexLabel"></span><i data-icon="chevron-down"></i></button>
-            <button class="tool" id="strategyChoice" aria-label="Execution strategy" data-do="strategies" aria-haspopup="dialog"><span id="strategyLabel"></span><i data-icon="chevron-down"></i></button>
+            <button class="tool" id="strategyChoice" aria-label="Collaboration mode" data-do="strategies" aria-haspopup="dialog"><span id="strategyLabel"></span><i data-icon="chevron-down"></i></button>
             <button class="tool" id="rights" aria-label="Task permissions" data-do="permissions" aria-haspopup="dialog"><i data-icon="shield-check"></i><span id="accessLabel"></span><i data-icon="chevron-down"></i></button>
             <div class="send-controls">
               <button id="cancel" class="icon" data-do="cancel" title="Stop task" aria-label="Stop task" hidden><i data-icon="square"></i></button>

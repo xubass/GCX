@@ -2,28 +2,28 @@
 
 [返回首页](../README.md) · [工作任务](work.md) · [常见问题](troubleshooting.md)
 
-适用于 GCX 1.0.38 Windows x64 安装版。升级步骤请按当前运行版本选择。如果下载的是仓库源码，先看[从源码启动](development.md#从源码启动)。
+适用于 GCX 1.0.39 Windows x64 安装版。升级步骤请按当前运行版本选择。如果下载的是仓库源码，先看[从源码启动](development.md#从源码启动)。
 
 ## 下载安装包
 
-**[直接下载 GCX-Setup-1.0.38.exe](https://github.com/xubass/GCX/releases/download/v1.0.38/GCX-Setup-1.0.38.exe)**（16.9 MiB）
+**[直接下载 GCX-Setup-1.0.39.exe](https://github.com/xubass/GCX/releases/download/v1.0.39/GCX-Setup-1.0.39.exe)**（16.9 MiB）
 
-也可以进入 [GitHub Releases](https://github.com/xubass/GCX/releases/tag/v1.0.38)，展开 **Assets**，选择以 `.exe` 结尾的文件。安装时只需要这一份文件。`.sha256` 用于校验下载内容，**Source code** 是源码压缩包。
+也可以进入 [GitHub Releases](https://github.com/xubass/GCX/releases/tag/v1.0.39)，展开 **Assets**，选择以 `.exe` 结尾的文件。安装时只需要这一份文件。`.sha256` 用于校验下载内容，**Source code** 是源码压缩包。
 
 <details>
 <summary>如何核对下载文件的完整性？</summary>
 
-在安装包所在目录打开 PowerShell，运行以下命令。将输出的 `Hash` 与 [SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.38/GCX-Setup-1.0.38.exe.sha256) 中的第一串字符比较，字母大小写不影响结果。若不一致，请勿运行该文件。
+在安装包所在目录打开 PowerShell，运行以下命令。将输出的 `Hash` 与 [SHA-256 校验文件](https://github.com/xubass/GCX/releases/download/v1.0.39/GCX-Setup-1.0.39.exe.sha256) 中的第一串字符比较，字母大小写不影响结果。若不一致，请勿运行该文件。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.38.exe"
+Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.39.exe"
 ```
 
 </details>
 
 ## 首次启动
 
-1. 运行 `GCX-Setup-1.0.38.exe`，按提示安装到当前 Windows 用户。安装版内置 Python 3.12、Pillow 和桌面适配器。缺少 WebView2 时，交互式安装程序会询问是否安装。
+1. 运行 `GCX-Setup-1.0.39.exe`，按提示安装到当前 Windows 用户。安装版内置 Python 3.12、Pillow 和桌面适配器。缺少 WebView2 时，交互式安装程序会询问是否安装。
 2. 从桌面或开始菜单打开 **GCX**。环境已经就绪时直接进入主界面。若出现欢迎页，可以逐项安装，缺少多项时也可以点 **一键安装缺失组件**。
 3. 在对应应用里用自己的账号完成登录。回到 GCX 会自动复检，也可以点 **重新检测**。已登录 Gemini 的用户可选 **仅使用对话**。全部就绪后点 **进入 GCX**。
 4. 暂时不配置时选 **稍后设置**。以后从 **设置 → 连接 → 环境检查 → 检查环境** 重新打开。
@@ -83,9 +83,9 @@ Get-FileHash -Algorithm SHA256 -LiteralPath ".\GCX-Setup-1.0.38.exe"
 
 先打开 **设置 → 版本与更新**，查看正在运行的版本号。升级方式由当前客户端决定。
 
-| 当前版本 | 升级到 1.0.38 |
+| 当前版本 | 升级到 1.0.39 |
 | --- | --- |
-| 1.0.37 | 在新版本提醒里点 **立即更新**，或点 **检查更新 → 立即更新**。GCX 在应用内下载、校验、备份并安装。 |
+| 1.0.37、1.0.38 | 在新版本提醒里点 **立即更新**，或点 **检查更新 → 立即更新**。GCX 在应用内下载、校验、备份并安装。 |
 | 1.0.34 至 1.0.36 | 旧版的 **下载新版** 会打开浏览器。下载并运行一次[正式版安装包](#下载安装包)。 |
 | 1.0.33 及更早版本 | 直接运行[正式版安装包](#下载安装包)。无需卸载旧版或逐个安装中间版本。 |
 
